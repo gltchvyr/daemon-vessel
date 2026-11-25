@@ -15,7 +15,7 @@ from typing import Any, Iterable
 
 from jsonschema import Draft202012Validator, FormatChecker
 
-from . import access_index, crossing, registry
+from . import access_index, crossing, immutable_generation, registry
 
 SCHEMAS = pathlib.Path(__file__).with_name("schemas")
 UTC = dt.timezone.utc
@@ -120,7 +120,9 @@ def candidate_validate(source: str | pathlib.Path, expected: str) -> dict[str, A
     if value["sha256"] != _digest({key: child for key, child in value.items() if key != "sha256"}):
         raise H3Error("refused: candidate digest mismatch", code="source_digest_mismatch")
     return value
-def _home(home: str | pathlib.Path) -> pathlib.Path: return crossing.resolve_home(home).home
+def _home(home: str | pathlib.Path) -> pathlib.Path:
+    with immutable_generation.RootIdentityGuard(home):
+        return crossing.resolve_home(home).home
 
 
 def _safe_relative(locator: object) -> pathlib.PurePosixPath:
@@ -228,9 +230,13 @@ def _digest_file(raw: bytes, label: str) -> str:
 def _installed(home: pathlib.Path) -> tuple[dict[str, Any], dict[str, Any], str, str]:
     """Consume only the public installed-evidence snapshot boundaries."""
     try:
-        registry_snapshot = registry.validate_installed_snapshot(home=home)
-        index_snapshot = access_index.validate_installed_snapshot(registry_snapshot.value, home=home)
-    except (OSError, ValueError, registry.RegistryError, access_index.AccessIndexError, H3Error) as exc:
+        view = immutable_generation.resolve_generation_view(home)
+        registry_snapshot = registry.validate_installed_snapshot(home=home, resolved_view=view)
+        index_snapshot = access_index.validate_installed_snapshot(
+            registry_snapshot, home=home, resolved_view=view
+        )
+    except (OSError, ValueError, registry.RegistryError, access_index.AccessIndexError,
+            immutable_generation.ImmutableGenerationRefusal, H3Error) as exc:
         if isinstance(exc, H3Error): raise
         raise H3Error("refused: installed inputs unavailable", code="installed_input_invalid") from exc
     return index_snapshot.value, registry_snapshot.value, index_snapshot.sha256, registry_snapshot.sha256

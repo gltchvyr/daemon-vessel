@@ -59,6 +59,8 @@ class ValidatedSnapshot:
     value: object
     sha256: str
     schema_sha256: str
+    generation_id: str | None = None
+    view_root: pathlib.Path | None = None
 
 
 def _freeze(value: object) -> object:
@@ -215,14 +217,30 @@ def validate_snapshot(index_bytes: bytes, schema_bytes: bytes, registry_snapshot
     return ValidatedSnapshot(index_bytes, schema_bytes, _freeze(value), actual, _sha256(schema_bytes))
 
 
-def validate_installed_snapshot(registry_snapshot: object, *, home: str | pathlib.Path | None = None) -> ValidatedSnapshot:
-    """Own the complete installed Access Index evidence bundle publicly."""
-    paths = resolve_home(home)
+def _validate_installed_snapshot_at(
+    root: pathlib.Path,
+    registry_snapshot: object,
+    *,
+    expected: dict[str, str] | None = None,
+    generation_id: str | None,
+) -> ValidatedSnapshot:
+    """Validate installed bytes at an already resolved immutable view root."""
+    paths = AccessIndexPaths(root)
     index_bytes = _read_bytes(paths.index, "installed access index")
     schema_bytes = _read_bytes(paths.schema, "installed schema")
     digest_bytes = _read_bytes(paths.digest, "installed access index digest")
     receipt_bytes = _read_bytes(paths.receipt, "installation receipt")
     receipt_digest_bytes = _read_bytes(paths.receipt_digest, "installed receipt digest")
+    if expected is not None:
+        actual_members = {
+            "schema": _sha256(schema_bytes),
+            "index": _sha256(index_bytes),
+            "digest": _sha256(digest_bytes),
+            "receipt": _sha256(receipt_bytes),
+            "receipt_digest": _sha256(receipt_digest_bytes),
+        }
+        if actual_members != expected:
+            raise AccessIndexDigestMismatchError("refused: immutable Access Index member mismatch")
     try:
         digest, receipt_digest = digest_bytes.decode("ascii"), receipt_digest_bytes.decode("ascii")
     except UnicodeError as exc:
@@ -237,7 +255,55 @@ def validate_installed_snapshot(registry_snapshot: object, *, home: str | pathli
     if (receipt.get("index_sha256") != snapshot.sha256 or receipt.get("schema_sha256") != snapshot.schema_sha256 or
             not isinstance(schema, dict) or receipt.get("schema_id") != schema.get("$id")):
         raise AccessIndexDigestMismatchError("refused: installed Access Index receipt linkage mismatch")
-    return snapshot
+    return ValidatedSnapshot(
+        snapshot.raw,
+        snapshot.schema_raw,
+        snapshot.value,
+        snapshot.sha256,
+        snapshot.schema_sha256,
+        generation_id,
+        root,
+    )
+
+
+def validate_installed_snapshot(
+    registry_snapshot: object,
+    *,
+    home: str | pathlib.Path | None = None,
+    resolved_view: object | None = None,
+) -> ValidatedSnapshot:
+    """Resolve Access Index and Registry from the same generation view."""
+    from . import immutable_generation
+
+    selected = home if home is not None else os.environ.get("GLITCH_CONTINUITY_HOME")
+    if not selected:
+        raise AccessIndexError("refused: GLITCH_CONTINUITY_HOME or --home is required")
+    with immutable_generation.RootIdentityGuard(selected) as guarded_root:
+        resolve_home(guarded_root)
+        if resolved_view is None:
+            view = immutable_generation._resolve_generation_view(guarded_root)
+        else:
+            view = resolved_view
+            immutable_generation._assert_resolved_view_root(view, guarded_root)
+        return _validated_snapshot_from_view(registry_snapshot, view)
+
+
+def _validated_snapshot_from_view(registry_snapshot: object, view: object) -> ValidatedSnapshot:
+    registry_generation = getattr(registry_snapshot, "generation_id", None)
+    registry_root = getattr(registry_snapshot, "view_root", None)
+    if registry_root is not None and (
+        registry_generation != getattr(view, "generation_id", None)
+        or pathlib.Path(registry_root) != pathlib.Path(view.registry_root)
+    ):
+        raise AccessIndexError("refused: Registry and Access Index views differ")
+    if getattr(view, "access_snapshot", None) is not None:
+        return view.access_snapshot
+    value = getattr(registry_snapshot, "value", registry_snapshot)
+    return _validate_installed_snapshot_at(
+        view.access_root,
+        value,
+        generation_id=getattr(view, "generation_id", None),
+    )
 
 
 def _atomic_write(path: pathlib.Path, content: bytes) -> None:
@@ -311,24 +377,13 @@ def install(*, source: pathlib.Path, schema_source: pathlib.Path, expected_sha25
 
 
 def validate(*, home: str | pathlib.Path | None = None) -> tuple[AccessIndexPaths, dict]:
-    paths = resolve_home(home)
-    index_bytes = _read_bytes(paths.index, "installed access index"); schema_bytes = _read_bytes(paths.schema, "installed schema"); receipt_bytes = _read_bytes(paths.receipt, "installation receipt"); digest_bytes = _read_bytes(paths.digest, "installed access index digest"); receipt_digest_bytes = _read_bytes(paths.receipt_digest, "installed receipt digest")
-    index = _decode_json(index_bytes, "installed access index"); schema = _decode_json(schema_bytes, "installed schema"); receipt = _decode_json(receipt_bytes, "installation receipt")
-    try: digest = digest_bytes.decode("ascii")
-    except UnicodeError as exc: raise AccessIndexDigestMismatchError("refused: malformed installed access index digest") from exc
-    if not re.fullmatch(r"[0-9a-f]{64}\n", digest): raise AccessIndexDigestMismatchError("refused: malformed installed access index digest")
-    try: receipt_digest = receipt_digest_bytes.decode("ascii")
-    except UnicodeError as exc: raise AccessIndexDigestMismatchError("refused: malformed installed receipt digest") from exc
-    if not re.fullmatch(r"[0-9a-f]{64}\n", receipt_digest): raise AccessIndexDigestMismatchError("refused: malformed installed receipt digest")
-    actual = _sha256(index_bytes); schema_digest = _sha256(schema_bytes)
-    if not isinstance(receipt, dict) or digest[:-1] != actual or receipt.get("index_sha256") != actual: raise AccessIndexDigestMismatchError("refused: installed access index digest mismatch")
-    if receipt_digest[:-1] != _sha256(receipt_bytes): raise AccessIndexDigestMismatchError("refused: installed receipt digest mismatch")
-    if receipt.get("schema_sha256") != schema_digest or not isinstance(schema, dict) or receipt.get("schema_id") != schema.get("$id"): raise AccessIndexDigestMismatchError("refused: installed schema digest mismatch")
-    _validate_schema(index, schema)
-    try: _, installed_registry = registry.validate(home=paths.home)
-    except registry.RegistryError as exc: raise AccessIndexError("refused: installed Resource Registry is missing or invalid") from exc
-    _validate_semantics(index, installed_registry)
-    return paths, index
+    try:
+        registry_snapshot = registry.validate_installed_snapshot(home=home)
+        snapshot = validate_installed_snapshot(registry_snapshot, home=home)
+    except registry.RegistryError as exc:
+        raise AccessIndexError("refused: installed Resource Registry is missing or invalid") from exc
+    root = snapshot.view_root or resolve_home(home).home
+    return AccessIndexPaths(root), _decode_json(snapshot.raw, "installed access index")
 
 
 def resolve(entry_id: str, *, home: str | pathlib.Path | None = None) -> dict:

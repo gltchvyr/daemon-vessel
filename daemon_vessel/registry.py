@@ -66,6 +66,8 @@ class ValidatedSnapshot:
     value: object
     sha256: str
     schema_sha256: str
+    generation_id: str | None = None
+    view_root: pathlib.Path | None = None
 
 
 def _freeze(value: object) -> object:
@@ -204,13 +206,27 @@ def validate_snapshot(registry_bytes: bytes, schema_bytes: bytes, *, expected_sh
     return ValidatedSnapshot(registry_bytes, schema_bytes, _freeze(value), actual, _sha256(schema_bytes))
 
 
-def validate_installed_snapshot(*, home: str | pathlib.Path | None = None) -> ValidatedSnapshot:
-    """Own the complete installed Registry evidence bundle in one public API."""
-    paths = resolve_home(home)
+def _validate_installed_snapshot_at(
+    root: pathlib.Path,
+    *,
+    expected: dict[str, str] | None = None,
+    generation_id: str | None,
+) -> ValidatedSnapshot:
+    """Validate installed bytes at an already resolved immutable view root."""
+    paths = RegistryPaths(root)
     registry_bytes = _read_bytes(paths.registry, "installed registry")
     schema_bytes = _read_bytes(paths.schema, "installed schema")
     digest_bytes = _read_bytes(paths.digest, "installed registry digest")
     receipt_bytes = _read_bytes(paths.receipt, "installation receipt")
+    if expected is not None:
+        actual_members = {
+            "schema": _sha256(schema_bytes),
+            "resources": _sha256(registry_bytes),
+            "digest": _sha256(digest_bytes),
+            "receipt": _sha256(receipt_bytes),
+        }
+        if actual_members != expected:
+            raise RegistryDigestMismatchError("refused: immutable Registry member mismatch")
     try:
         digest = digest_bytes.decode("ascii")
     except UnicodeError as exc:
@@ -220,13 +236,49 @@ def validate_installed_snapshot(*, home: str | pathlib.Path | None = None) -> Va
     receipt = _decode_json(receipt_bytes, "installation receipt")
     if not isinstance(receipt, dict):
         raise RegistrySchemaError("refused: installation receipt must be an object")
-    snapshot = validate_snapshot(registry_bytes, schema_bytes, expected_sha256=digest[:-1])
-    if receipt.get("registry_sha256") != snapshot.sha256 or receipt.get("schema_sha256") != snapshot.schema_sha256:
+    registry_sha256 = _sha256(registry_bytes)
+    schema_sha256 = _sha256(schema_bytes)
+    if digest[:-1] != registry_sha256 or receipt.get("registry_sha256") != registry_sha256 or receipt.get("schema_sha256") != schema_sha256:
         raise RegistryDigestMismatchError("refused: installed Registry receipt linkage mismatch")
     schema = _decode_json(schema_bytes, "installed schema")
     if not isinstance(schema, dict) or receipt.get("schema_id") != schema.get("$id"):
         raise RegistrySchemaError("refused: installation receipt schema ID mismatch")
-    return snapshot
+    snapshot = validate_snapshot(registry_bytes, schema_bytes, expected_sha256=digest[:-1])
+    return ValidatedSnapshot(
+        snapshot.raw,
+        snapshot.schema_raw,
+        snapshot.value,
+        snapshot.sha256,
+        snapshot.schema_sha256,
+        generation_id,
+        root,
+    )
+
+
+def validate_installed_snapshot(
+    *,
+    home: str | pathlib.Path | None = None,
+    resolved_view: object | None = None,
+) -> ValidatedSnapshot:
+    """Resolve and validate one Registry view through the generation boundary."""
+    from . import immutable_generation
+
+    selected = home if home is not None else os.environ.get("GLITCH_CONTINUITY_HOME")
+    if not selected:
+        raise MissingContinuityHomeError("refused: GLITCH_CONTINUITY_HOME or --home is required")
+    with immutable_generation.RootIdentityGuard(selected) as guarded_root:
+        resolve_home(guarded_root)
+        if resolved_view is None:
+            view = immutable_generation._resolve_generation_view(guarded_root)
+        else:
+            view = resolved_view
+            immutable_generation._assert_resolved_view_root(view, guarded_root)
+        if getattr(view, "registry_snapshot", None) is not None:
+            return view.registry_snapshot
+        return _validate_installed_snapshot_at(
+            view.registry_root,
+            generation_id=getattr(view, "generation_id", None),
+        )
 
 
 def _atomic_write(path: pathlib.Path, content: bytes) -> None:
@@ -295,33 +347,9 @@ def install(*, source: pathlib.Path, schema_source: pathlib.Path, expected_sha25
 
 
 def validate(*, home: str | pathlib.Path | None = None) -> tuple[RegistryPaths, dict]:
-    paths = resolve_home(home)
-    registry_bytes = _read_bytes(paths.registry, "installed registry")
-    schema_bytes = _read_bytes(paths.schema, "installed schema")
-    receipt_bytes = _read_bytes(paths.receipt, "installation receipt")
-    digest_bytes = _read_bytes(paths.digest, "installed registry digest")
-    registry = _decode_json(registry_bytes, "installed registry")
-    schema = _decode_json(schema_bytes, "installed schema")
-    receipt = _decode_json(receipt_bytes, "installation receipt")
-    if not isinstance(receipt, dict):
-        raise RegistrySchemaError("refused: installation receipt must be an object")
-    try:
-        stored_digest_text = digest_bytes.decode("ascii")
-    except UnicodeError as exc:
-        raise RegistryDigestMismatchError("refused: malformed installed registry digest") from exc
-    if not re.fullmatch(r"[0-9a-f]{64}\n", stored_digest_text):
-        raise RegistryDigestMismatchError("refused: malformed installed registry digest")
-    stored_digest = stored_digest_text[:-1]
-    actual_digest = _sha256(registry_bytes)
-    schema_digest = _sha256(schema_bytes)
-    if stored_digest != actual_digest or receipt.get("registry_sha256") != actual_digest:
-        raise RegistryDigestMismatchError("refused: installed registry digest mismatch")
-    if receipt.get("schema_sha256") != schema_digest:
-        raise RegistryDigestMismatchError("refused: installed schema digest mismatch")
-    if isinstance(schema, dict) and receipt.get("schema_id") != schema.get("$id"):
-        raise RegistrySchemaError("refused: installation receipt schema ID mismatch")
-    _validate(registry, schema)
-    return paths, registry
+    snapshot = validate_installed_snapshot(home=home)
+    root = snapshot.view_root or resolve_home(home).home
+    return RegistryPaths(root), _decode_json(snapshot.raw, "installed registry")
 
 
 def resolve(resource_id: str, *, home: str | pathlib.Path | None = None) -> dict:
