@@ -6,3 +6,10 @@ daemon_vessel/schemas/context-request.schema.json -text
 daemon_vessel/schemas/context-packet-v0.2.schema.json -text
 daemon_vessel/schemas/candidate-delta.schema.json -text
 daemon_vessel/schemas/h3-receipt.schema.json -text
+daemon_vessel/schemas/active-generation-pointer-v5.schema.json -text
+daemon_vessel/schemas/generation-zero-attestation-v5.schema.json -text
+daemon_vessel/schemas/immutable-generation-content-manifest-v5.schema.json -text
+daemon_vessel/schemas/immutable-generation-envelope-v5.schema.json -text
+daemon_vessel/schemas/immutable-generation-receipt-v5.schema.json -text
+daemon_vessel/schemas/immutable-generation-schema-catalog-v5.json -text
+daemon_vessel/schemas/immutable-migration-marker-v5.schema.json -text

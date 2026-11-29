@@ -978,8 +978,15 @@ def _reconstruct_history_chain(
     active_raw: bytes,
     active_pointer: Mapping[str, Any],
     history: Mapping[str, HistoryEntry],
+    *,
+    allow_retained_descendants: bool = False,
 ) -> tuple[str, ...]:
-    """Require one exact chain consuming every retained pointer once."""
+    """Require one exact chain consuming every retained pointer once.
+
+    Phase B rollback may make an ancestor active while retaining one linear
+    descendant chain.  The default remains the Phase A ancestor-only rule so
+    direct validation callers do not silently gain a broader contract.
+    """
 
     active_digest = sha256_bytes(active_raw)
     seen = {active_digest}
@@ -1006,6 +1013,20 @@ def _reconstruct_history_chain(
         current = entry.pointer
     if current["payload"].get("previous_pointer_sha256") is not None:
         raise ImmutableGenerationRefusal("pointer_identity")
+    if allow_retained_descendants:
+        remaining = set(history) - set(consumed)
+        descendant_of = active_digest
+        while remaining:
+            matches = [
+                digest for digest in remaining
+                if history[digest].pointer["payload"].get("layout") == "immutable"
+                and history[digest].pointer["payload"].get("previous_pointer_sha256") == descendant_of
+            ]
+            if len(matches) != 1:
+                raise ImmutableGenerationRefusal("pointer_identity")
+            descendant_of = matches[0]
+            consumed.append(descendant_of)
+            remaining.remove(descendant_of)
     if len(consumed) != len(set(consumed)) or set(consumed) != set(history):
         raise ImmutableGenerationRefusal("pointer_identity")
     return tuple(consumed)
@@ -1115,9 +1136,18 @@ def _resolve_generation_view(root: pathlib.Path) -> ResolvedView:
         validate_schema(candidate, "https://gltch.invalid/schemas/active-generation-pointer/0.5.0", schemas)
         if candidate.get("payload_sha256") != sha256_jcs(candidate.get("payload")):
             raise ImmutableGenerationRefusal("pointer_identity")
-    _reconstruct_history_chain(pointer_raw, pointer, history)
+    allow_rollback_descendants = (
+        pointer["payload"]["layout"] == "legacy_fixed"
+        and rollback["payload"]["layout"] == "immutable"
+    )
+    _reconstruct_history_chain(
+        pointer_raw,
+        pointer,
+        history,
+        allow_retained_descendants=allow_rollback_descendants,
+    )
     known_pointer_bytes = {pointer_raw, *(entry.raw for entry in history.values())}
-    if rollback_raw not in known_pointer_bytes:
+    if rollback_raw not in known_pointer_bytes and rollback["payload"]["layout"] == "legacy_fixed":
         raise ImmutableGenerationRefusal("pointer_identity")
     if pointer["payload"]["layout"] == "legacy_fixed":
         if pointer != legacy_pointer:

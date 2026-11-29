@@ -312,6 +312,28 @@ def _backup_existing(paths: RegistryPaths) -> None:
 
 def install(*, source: pathlib.Path, schema_source: pathlib.Path, expected_sha256: str, home: str | pathlib.Path | None = None, replace: bool = False) -> RegistryPaths:
     paths = resolve_home(home)
+    if not paths.home.exists():
+        expected = expected_sha256.lower()
+        if len(expected) != 64 or any(char not in "0123456789abcdef" for char in expected):
+            raise RegistryDigestMismatchError("refused: --expect-sha256 must be a lowercase SHA-256 digest")
+        source_bytes = _read_bytes(source, "source registry")
+        schema_bytes = _read_bytes(schema_source, "source schema")
+        if _sha256(source_bytes) != expected:
+            raise RegistryDigestMismatchError("refused: registry digest does not match --expect-sha256")
+        _validate(_decode_json(source_bytes, "source registry"), _decode_json(schema_bytes, "source schema"))
+    from .immutable_generation_mutation import legacy_install_lock
+
+    with legacy_install_lock(paths.home):
+        return _install_under_lock(
+            paths=paths,
+            source=source,
+            schema_source=schema_source,
+            expected_sha256=expected_sha256,
+            replace=replace,
+        )
+
+
+def _install_under_lock(*, paths: RegistryPaths, source: pathlib.Path, schema_source: pathlib.Path, expected_sha256: str, replace: bool) -> RegistryPaths:
     expected = expected_sha256.lower()
     if len(expected) != 64 or any(char not in "0123456789abcdef" for char in expected):
         raise RegistryDigestMismatchError("refused: --expect-sha256 must be a lowercase SHA-256 digest")

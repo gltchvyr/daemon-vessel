@@ -351,6 +351,24 @@ def _replace_complete_installation(paths: AccessIndexPaths, contents: dict[pathl
 
 def install(*, source: pathlib.Path, schema_source: pathlib.Path, expected_sha256: str, home: str | pathlib.Path | None = None, replace: bool = False) -> AccessIndexPaths:
     paths = resolve_home(home)
+    if not paths.home.exists():
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+            raise AccessIndexDigestMismatchError("refused: --expect-sha256 must be a lowercase SHA-256 digest")
+        if _sha256(_read_bytes(source, "source access index")) != expected_sha256:
+            raise AccessIndexDigestMismatchError("refused: access index digest does not match --expect-sha256")
+    from .immutable_generation_mutation import legacy_install_lock
+
+    with legacy_install_lock(paths.home):
+        return _install_under_lock(
+            paths=paths,
+            source=source,
+            schema_source=schema_source,
+            expected_sha256=expected_sha256,
+            replace=replace,
+        )
+
+
+def _install_under_lock(*, paths: AccessIndexPaths, source: pathlib.Path, schema_source: pathlib.Path, expected_sha256: str, replace: bool) -> AccessIndexPaths:
     if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
         raise AccessIndexDigestMismatchError("refused: --expect-sha256 must be a lowercase SHA-256 digest")
     source_bytes = _read_bytes(source, "source access index"); schema_bytes = _read_bytes(schema_source, "source schema")
