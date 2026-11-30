@@ -11,6 +11,7 @@ import re
 import stat
 import tempfile
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any, Iterable
 
 from jsonschema import Draft202012Validator, FormatChecker
@@ -227,7 +228,10 @@ def _digest_file(raw: bytes, label: str) -> str:
     return text[:-1]
 
 
-def _installed(home: pathlib.Path) -> tuple[dict[str, Any], dict[str, Any], str, str]:
+def _installed_view(home: pathlib.Path) -> tuple[
+    dict[str, Any], dict[str, Any], str, str, pathlib.Path,
+    Mapping[str, Mapping[str, Any]] | None,
+]:
     """Consume only the public installed-evidence snapshot boundaries."""
     try:
         view = immutable_generation.resolve_generation_view(home)
@@ -239,7 +243,29 @@ def _installed(home: pathlib.Path) -> tuple[dict[str, Any], dict[str, Any], str,
             immutable_generation.ImmutableGenerationRefusal, H3Error) as exc:
         if isinstance(exc, H3Error): raise
         raise H3Error("refused: installed inputs unavailable", code="installed_input_invalid") from exc
-    return index_snapshot.value, registry_snapshot.value, index_snapshot.sha256, registry_snapshot.sha256
+    descriptors = None
+    source_root = home
+    if view.layout == "immutable":
+        source_root = view.registry_root
+        descriptors = MappingProxyType({
+            descriptor["resource_id"]: descriptor
+            for descriptor in view.source_members
+        })
+    return (
+        index_snapshot.value,
+        registry_snapshot.value,
+        index_snapshot.sha256,
+        registry_snapshot.sha256,
+        source_root,
+        descriptors,
+    )
+
+
+def _installed(home: pathlib.Path) -> tuple[dict[str, Any], dict[str, Any], str, str]:
+    """Compatibility boundary returning the four public installed snapshots."""
+
+    index, resources, index_sha, registry_sha, _, _ = _installed_view(home)
+    return index, resources, index_sha, registry_sha
 
 
 def _transaction_id(request_id: str) -> str: return _id("transaction", request_id)
@@ -300,13 +326,46 @@ def _phase(home: pathlib.Path, request_id: str, phase: str, value: dict[str, Any
     _write_json(home / "context" / "transactions" / _transaction_id(request_id).replace(":", "-") / f"{phase}.json", value)
 
 
-def _resource_locators(resource: Mapping[str, Any]) -> list[tuple[Mapping[str, Any], pathlib.PurePosixPath]]:
+def _resource_locators(
+    resource: Mapping[str, Any],
+    source_descriptors: Mapping[str, Mapping[str, Any]] | None = None,
+) -> list[tuple[Mapping[str, Any], pathlib.PurePosixPath]]:
     """Return all eligible local locators in stable authority order.
 
     Pointer locators deliberately remain out of this list: they are evidence of
     a thin resource, never hydrated source content.
     """
     if resource.get("locator_state") != "resolved": return []
+    if source_descriptors is not None:
+        descriptor = source_descriptors.get(resource.get("id"))
+        if descriptor is None:
+            return []
+        locators = resource.get("locators", ())
+        ordinal = descriptor.get("locator_ordinal")
+        if type(ordinal) is not int or ordinal < 0 or ordinal >= len(locators):
+            raise H3Error("refused: immutable source binding unavailable", code="installed_input_invalid")
+        locator = locators[ordinal]
+        if not isinstance(locator, Mapping):
+            raise H3Error("refused: immutable source binding unavailable", code="installed_input_invalid")
+        expected_identity = immutable_generation.source_locator_identity(resource["id"], ordinal, locator)
+        bindings = {
+            "surface": "surface",
+            "uri": "locator_uri",
+            "authority": "authority",
+            "access_mode": "access_mode",
+            "status": "status",
+            "version_ref": "version_ref",
+            "content_hash": "content_hash",
+        }
+        if (
+            not immutable_generation.eligible_source_locator(locator)
+            or descriptor.get("resource_id") != resource.get("id")
+            or descriptor.get("locator_identity") != expected_identity
+            or descriptor.get("member_path") != locator.get("uri")
+            or any(descriptor.get(target) != locator.get(source) for source, target in bindings.items())
+        ):
+            raise H3Error("refused: immutable source binding unavailable", code="installed_input_invalid")
+        return [(locator, _safe_relative(descriptor["member_path"]))]
     locators = [value for value in resource.get("locators", []) if isinstance(value, Mapping)]
     locators.sort(key=lambda value: (_AUTHORITY.get(value.get("authority"), 99), value.get("uri", "")))
     selected = []
@@ -327,9 +386,23 @@ def _tokens(text: str) -> int:
     return len(re.findall(r"\S+", text))
 
 
-def _source_read(home: pathlib.Path, resource: dict[str, Any], locator: dict[str, Any], relative: pathlib.PurePosixPath, remaining_chars: int, remaining_tokens: int | None) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]], bool]:
+def _source_read(
+    home: pathlib.Path,
+    resource: dict[str, Any],
+    locator: dict[str, Any],
+    relative: pathlib.PurePosixPath,
+    remaining_chars: int,
+    remaining_tokens: int | None,
+    descriptor: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]], bool]:
     """Bounded, non-network source read. Returns source, unresolved, ledger, thin."""
     resource_id = resource["id"]
+    if descriptor is not None and (
+        descriptor.get("resource_id") != resource_id
+        or descriptor.get("member_path") != relative.as_posix()
+        or descriptor.get("locator_uri") != locator.get("uri")
+    ):
+        raise H3Error("refused: immutable source binding unavailable", code="installed_input_invalid")
     candidate = home / relative
     path = _inside(home, candidate)
     unresolved: list[dict[str, Any]] = []; ledger: list[dict[str, Any]] = []
@@ -420,6 +493,13 @@ def _source_read(home: pathlib.Path, resource: dict[str, Any], locator: dict[str
     if suffix not in {".txt", ".md", ".json", ".jsonl"}:
         return None, [{"code":"unsupported_media","detail":"approved local source media is unsupported","source_refs":[resource_id]}], ledger, True
     actual, expected = hashlib.sha256(raw).hexdigest(), locator.get("content_hash")
+    if descriptor is not None and (
+        descriptor.get("bytes") != len(raw)
+        or descriptor.get("sha256") != actual
+        or descriptor.get("content_hash") != actual
+        or expected != actual
+    ):
+        raise H3Error("refused: immutable source member mismatch", code="installed_input_invalid")
     if isinstance(expected, str) and SHA256.fullmatch(expected) and expected != actual:
         return None, [{"code":"digest_mismatch","detail":"approved local source digest mismatch","source_refs":[resource_id]}], ledger, True
     try: text = raw.decode("utf-8")
@@ -444,7 +524,13 @@ def _source_read(home: pathlib.Path, resource: dict[str, Any], locator: dict[str
     return {"source_id":source_id,"resource_id":resource_id,"event_id":None,"actor_id":None,"speaker_position":"unknown","authority":locator["authority"],"continuity_role":resource["continuity_role"],"privacy":resource["privacy"],"provenance":"installed_local_source","fidelity":"exact_bytes_verified" if isinstance(expected, str) and SHA256.fullmatch(expected) else "exact_bytes_unverified","content":{"media_type":"application/json" if suffix == ".json" else "text/plain","sha256":actual,"inline":excerpt,"ref":None,"chars":len(excerpt)}}, unresolved, ledger, truncated
 
 
-def _hydrate(request: dict[str, Any], home: pathlib.Path, index: dict[str, Any], resources: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str], list[str], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+def _hydrate(
+    request: dict[str, Any],
+    home: pathlib.Path,
+    index: dict[str, Any],
+    resources: dict[str, Any],
+    source_descriptors: Mapping[str, Mapping[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[str], list[str], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     nodes = {item.get("id"):item for item in index.get("entries", []) if isinstance(item, Mapping) and isinstance(item.get("id"), str)}
     catalog = {item.get("id"):item for item in resources.get("resources", []) if isinstance(item, Mapping) and isinstance(item.get("id"), str)}
     unknown = [seed for seed in request["seed_ids"] if seed not in nodes]
@@ -469,7 +555,7 @@ def _hydrate(request: dict[str, Any], home: pathlib.Path, index: dict[str, Any],
             resource = catalog.get(resource_id)
             if resource is None: raise H3Error("refused: installed index has unknown resource", code="installed_input_invalid")
             if resource.get("privacy") not in request["allowed_privacy"]: unresolved.append({"code":"privacy_refused","detail":"source privacy is not allowed","source_refs":[resource_id]}); continue
-            used.append(resource_id); choices = _resource_locators(resource)
+            used.append(resource_id); choices = _resource_locators(resource, source_descriptors)
             if not choices:
                 code = "pointer_dead_end" if any(locator.get("authority") == "pointer" and locator.get("status") == "active" for locator in resource.get("locators", []) if isinstance(locator, Mapping)) else "access_not_available"
                 unresolved.append({"code":code,"detail":"no approved local locator","source_refs":[resource_id]}); continue
@@ -477,7 +563,8 @@ def _hydrate(request: dict[str, Any], home: pathlib.Path, index: dict[str, Any],
             token_limit = request["budgets"]["max_tokens"] or None
             remaining_tokens = None if token_limit is None else token_limit - sum(_tokens(row["content"]["inline"] or "") for row in sources)
             for locator, relative in choices:
-                source, outcomes, operations, _thin = _source_read(home, resource, locator, relative, remaining, remaining_tokens)
+                descriptor = None if source_descriptors is None else source_descriptors.get(resource_id)
+                source, outcomes, operations, _thin = _source_read(home, resource, locator, relative, remaining, remaining_tokens, descriptor)
                 unresolved.extend(outcomes); ledger.extend(operations)
                 if source is not None:
                     sources.append(source)
@@ -514,14 +601,20 @@ def _hydrate(request: dict[str, Any], home: pathlib.Path, index: dict[str, Any],
     return sources, visited, used, traversal, unresolved, ledger
 
 
-def _make_packet(request: dict[str, Any], home: pathlib.Path, index: dict[str, Any], resources: dict[str, Any]) -> dict[str, Any]:
-    sources, nodes, used, traversal, unresolved, ledger = _hydrate(request, home, index, resources); packet_id = _id("packet", request["request_id"])
+def _make_packet(
+    request: dict[str, Any],
+    home: pathlib.Path,
+    index: dict[str, Any],
+    resources: dict[str, Any],
+    source_descriptors: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    sources, nodes, used, traversal, unresolved, ledger = _hydrate(request, home, index, resources, source_descriptors); packet_id = _id("packet", request["request_id"])
     omissions = [{"kind":"source","reason":row["detail"],"source_refs":row["source_refs"]} for row in unresolved]
     value = {"schema":"gltch.context-packet/0.2.0","packet_id":packet_id,"created_at":request["created_at"],"request":{key:request[key] for key in ("request_id","task","intent","surface_id","room_id","namespaces","allowed_privacy","seed_ids")},"purpose":"bounded local context hydration","orientation":"deterministic explicit-seed traversal with ordered thin fallback","status":"grounded" if sources and not unresolved else "partial" if sources else "unresolved","sha256":"0"*64,"seeds":request["seed_ids"],"access_index_nodes":nodes,"registry_resources":used,"sources":sources,"traversal":traversal,"corrections":[],"open_commitments":[],"unresolved":unresolved,"runtime_seam":[],"budgets":{**request["budgets"],"used_hops":max([0,*[row["hop"] for row in traversal]]),"used_resources":len(used),"used_chars":sum(row["content"]["chars"] for row in sources)},"omissions":omissions,"compaction_ledger":ledger or [{"operation":"none","source_refs":[],"output_ref":None,"fidelity_loss":"none"}],"mutation_authorized":False,"canonical_effect":"none","construction_receipt_id":_receipt_id("construction",request["request_id"],packet_id,None)}
     value["sha256"] = _digest({key:child for key,child in value.items() if key != "sha256"}); return _valid(PACKET, value, "H3 packet")
 
 
-def _verify_existing_packet_for_recovery(root: pathlib.Path, request_path: pathlib.Path, raw_request: bytes, request: dict[str, Any], packet_path: pathlib.Path, packet: dict[str, Any], index: dict[str, Any], resources: dict[str, Any], index_sha: str, registry_sha: str) -> tuple[pathlib.Path, dict[str, Any]]:
+def _verify_existing_packet_for_recovery(root: pathlib.Path, request_path: pathlib.Path, raw_request: bytes, request: dict[str, Any], packet_path: pathlib.Path, packet: dict[str, Any], index: dict[str, Any], resources: dict[str, Any], index_sha: str, registry_sha: str, source_root: pathlib.Path, source_descriptors: Mapping[str, Mapping[str, Any]] | None) -> tuple[pathlib.Path, dict[str, Any]]:
     """Prove an extant packet before repairing its receipt or phase boundary."""
     if request_path.read_bytes() != raw_request or _read_artifact(request_path, REQUEST, "request") != request:
         raise H3Error("refused: persisted H3 request differs", code="receipt_integrity")
@@ -529,7 +622,7 @@ def _verify_existing_packet_for_recovery(root: pathlib.Path, request_path: pathl
         raise H3Error("refused: existing H3 packet placement mismatch", code="receipt_integrity")
     if packet["sha256"] != _digest({key:value for key,value in packet.items() if key != "sha256"}):
         raise H3Error("refused: existing H3 packet digest mismatch", code="receipt_integrity")
-    expected_packet = _make_packet(request, root, index, resources)
+    expected_packet = _make_packet(request, source_root, index, resources, source_descriptors)
     if packet != expected_packet or _canonical(packet) != _canonical(expected_packet):
         raise H3Error("refused: existing H3 packet reconstruction mismatch", code="receipt_integrity")
     receipt_path = _date_path(root,"receipts",packet["created_at"],packet["construction_receipt_id"])
@@ -578,7 +671,7 @@ def build(source: str | pathlib.Path, expected: str, home: str | pathlib.Path) -
     if request["budgets"]["max_hops"] > MAX_HOPS or request["budgets"]["max_resources"] > MAX_RESOURCES: raise H3Error("refused: H3 budget exceeds hard limit",code="budget_refused")
     root = _home(home)
     with crossing.serialization_lock(root / "context" / ".h3.lock"):
-        index, resources, index_sha, registry_sha = _installed(root); request_path = _date_path(root,"requests",request["created_at"],request["request_id"])
+        index, resources, index_sha, registry_sha, source_root, source_descriptors = _installed_view(root); request_path = _date_path(root,"requests",request["created_at"],request["request_id"])
         for previous_path in _artifacts(root, "requests"):
             previous = _read_artifact(previous_path, REQUEST, "request")
             if previous["request_id"] == request["request_id"] and previous_path != request_path:
@@ -592,12 +685,12 @@ def build(source: str | pathlib.Path, expected: str, home: str | pathlib.Path) -
         if existing is not None:
             if existing[1]["request"]["request_id"] != request["request_id"]: raise H3Error("refused: divergent packet collision",code="immutable_collision")
             packet_path, packet = existing
-            receipt_path, receipt = _verify_existing_packet_for_recovery(root,request_path,raw,request,packet_path,packet,index,resources,index_sha,registry_sha)
+            receipt_path, receipt = _verify_existing_packet_for_recovery(root,request_path,raw,request,packet_path,packet,index,resources,index_sha,registry_sha,source_root,source_descriptors)
             _write_json(receipt_path,receipt)
             _phase(root,request["request_id"],"packet",{"packet_id":packet["packet_id"],"packet_path":_relative(root,packet_path)})
             _phase(root,request["request_id"],"construction",{"receipt_id":receipt["receipt_id"],"receipt_path":_relative(root,receipt_path)})
             return packet
-        try: packet = _make_packet(request,root,index,resources)
+        try: packet = _make_packet(request,source_root,index,resources,source_descriptors)
         except H3Error as exc: _refusal(root,request["request_id"],None,None,index_sha,registry_sha,exc.code or "build_refused",attempt_digest=hashlib.sha256(raw).hexdigest(),created_at=request["created_at"]); raise
         packet_path = _date_path(root,"packets",packet["created_at"],packet["packet_id"]); receipt_path = _date_path(root,"receipts",packet["created_at"],packet["construction_receipt_id"])
         receipt = _receipt(kind="construction",outcome="constructed",request_id=request["request_id"],packet_id=packet["packet_id"],candidate_id=None,index_sha=index_sha,registry_sha=registry_sha,paths=[_relative(root,request_path),_relative(root,packet_path),_relative(root,receipt_path)],created_at=packet["created_at"])
@@ -674,7 +767,7 @@ candidate_append = append_h3_candidate
 
 
 def _verify_under_lock(home: str | pathlib.Path, *, recovery_candidate_id: str | None = None, recovery_boundary: str | None = None, recovery_duplicate_candidate_id: str | None = None, recovery_duplicate_boundary: str | None = None) -> dict[str, Any]:
-    root = _home(home); index,resources,index_sha,registry_sha = _installed(root); packets: dict[str,tuple[pathlib.Path,dict[str,Any]]] = {}; candidates: dict[str,tuple[pathlib.Path,dict[str,Any]]] = {}; receipts: dict[str,tuple[pathlib.Path,dict[str,Any]]] = {}
+    root = _home(home); index,resources,index_sha,registry_sha,source_root,source_descriptors = _installed_view(root); packets: dict[str,tuple[pathlib.Path,dict[str,Any]]] = {}; candidates: dict[str,tuple[pathlib.Path,dict[str,Any]]] = {}; receipts: dict[str,tuple[pathlib.Path,dict[str,Any]]] = {}
     context = root / "context"
     if context.exists():
         allowed_groups = {"requests", "packets", "candidates", "receipts", "dead-letter", "transactions", ".h3.lock"}
@@ -755,7 +848,7 @@ def _verify_under_lock(home: str | pathlib.Path, *, recovery_candidate_id: str |
         # the complete canonical packet.  This is the reconstruction boundary
         # for traversal, source acquisition, omissions and compaction.
         try:
-            reconstructed = _make_packet(immutable_request, root, index, resources)
+            reconstructed = _make_packet(immutable_request, source_root, index, resources, source_descriptors)
         except H3Error as exc:
             raise H3Error("refused: H3 packet reconstruction failed", code="receipt_integrity") from exc
         if packet != reconstructed:

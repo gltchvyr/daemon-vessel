@@ -23,15 +23,45 @@ from referencing.jsonschema import DRAFT202012
 
 SCHEMA_DIR = pathlib.Path(__file__).with_name("schemas")
 HEX = re.compile(r"^[0-9a-f]{64}$")
+SAFE_SOURCE_PATH = re.compile(
+    r"^(?!/)(?!.*(?:^|/)\.?(?:/|$))(?!.*//)"
+    r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*$"
+)
 SAFE_INTEGER = (1 << 53) - 1
 REPARSE_POINT = 0x400
+CONTENT_MANIFEST_SCHEMA_ID = "https://gltch.invalid/schemas/immutable-generation-content-manifest/0.5.1"
+ZERO_ATTESTATION_SCHEMA_ID = "https://gltch.invalid/schemas/generation-zero-attestation/0.5.1"
+SCHEMA_CATALOG_FILENAME = "immutable-generation-schema-catalog-v5r2.json"
+CONTENT_MANIFEST_SCHEMA_NAME = "gltch.immutable-generation-content-manifest/0.5.1"
+ZERO_ATTESTATION_SCHEMA_NAME = "gltch.generation-zero-attestation/0.5.1"
+GENERATION_CONTROL_PATHS = frozenset({
+    "manifest.json", "generation-receipt.json", "generation-envelope.json",
+})
+SOURCE_RESERVED_PREFIXES = (
+    "control/", ".tmp/", "schemas/", "evidence/", "mirrors/",
+    "contracts/", "registry/", "index/",
+)
+SOURCE_AUTHORITY_ALLOWLIST = frozenset({"original", "authoritative_mirror"})
 
 
 class ImmutableGenerationRefusal(RuntimeError):
     """A privacy-safe, stable semantic refusal."""
 
-    def __init__(self, code: str):
+    def __init__(
+        self,
+        code: str,
+        *,
+        resource_id: str | None = None,
+        locator_ordinal: int | None = None,
+        generation_prefix: str | None = None,
+    ):
         self.code = code
+        self.diagnostic = {
+            "code": code,
+            **({"resource_id": resource_id} if resource_id is not None else {}),
+            **({"locator_ordinal": locator_ordinal} if locator_ordinal is not None else {}),
+            **({"generation_prefix": generation_prefix} if generation_prefix is not None else {}),
+        }
         super().__init__(f"refused: {code}")
 
 
@@ -128,6 +158,20 @@ class GenerationLayout:
         )
 
 
+def fixed_member_paths() -> tuple[str, ...]:
+    """Return the unchanged V5R1 payload-member set in canonical order."""
+
+    layout = GenerationLayout(pathlib.Path("."))
+    return (
+        *layout.registry.values(),
+        *layout.access_index.values(),
+        *layout.mirrors.values(),
+        *layout.evidence.values(),
+        "evidence/git-lineage.json",
+        "evidence/materialization.json",
+    )
+
+
 def _assert_json_value(value: Any) -> None:
     if value is None or isinstance(value, (str, bool)):
         if isinstance(value, str) and any(0xD800 <= ord(char) <= 0xDFFF for char in value):
@@ -193,6 +237,228 @@ def sha256_jcs(value: Any) -> str:
 
 def sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
+
+
+@dataclass(frozen=True)
+class PreparedSourceMembers:
+    """Exact source bytes and descriptors bound to one validated Registry."""
+
+    registry_sha256: str
+    descriptors: tuple[Mapping[str, Any], ...]
+    members: Mapping[str, bytes]
+
+
+def _source_path_collision(left: str, right: str) -> bool:
+    return left == right or left.startswith(right + "/") or right.startswith(left + "/")
+
+
+def _source_path_allowed(path: object) -> bool:
+    return isinstance(path, str) and SAFE_SOURCE_PATH.fullmatch(path) is not None
+
+
+def eligible_source_locator(locator: Mapping[str, Any]) -> bool:
+    """Apply the V5R2R2 positive authority rule and retained predicates."""
+
+    return (
+        locator.get("authority") in SOURCE_AUTHORITY_ALLOWLIST
+        and locator.get("surface") == "continuity_home"
+        and locator.get("access_mode") == "local"
+        and locator.get("status") == "active"
+        and _source_path_allowed(locator.get("uri"))
+        and isinstance(locator.get("content_hash"), str)
+        and HEX.fullmatch(locator["content_hash"]) is not None
+    )
+
+
+def validate_source_locator_structure(
+    locator: Mapping[str, Any],
+    *,
+    resource_id: object = None,
+    locator_ordinal: object = None,
+    generation_id: str | None = None,
+) -> None:
+    """Validate source-path structure before applying authority eligibility."""
+
+    attempted = (
+        locator.get("surface") == "continuity_home"
+        and locator.get("access_mode") == "local"
+        and locator.get("status") == "active"
+    )
+    if (
+        attempted
+        and isinstance(locator.get("content_hash"), str)
+        and HEX.fullmatch(locator["content_hash"])
+        and not _source_path_allowed(locator.get("uri"))
+    ):
+        raise _source_refusal(
+            "source_path",
+            resource_id,
+            locator_ordinal,
+            generation_id,
+        )
+
+
+def source_locator_identity(resource_id: str, ordinal: int, locator: Mapping[str, Any]) -> str:
+    identity_input = {
+        "resource_id": resource_id,
+        "locator_ordinal": ordinal,
+        "surface": locator["surface"],
+        "uri": locator["uri"],
+        "authority": locator["authority"],
+        "access_mode": locator["access_mode"],
+        "status": locator["status"],
+        "version_ref": locator.get("version_ref"),
+        "content_hash": locator["content_hash"],
+    }
+    return sha256_jcs(identity_input)
+
+
+def _source_descriptor(
+    resource_id: str,
+    ordinal: int,
+    locator: Mapping[str, Any],
+    raw: bytes,
+) -> Mapping[str, Any]:
+    return MappingProxyType({
+        "resource_id": resource_id,
+        "locator_ordinal": ordinal,
+        "locator_identity": source_locator_identity(resource_id, ordinal, locator),
+        "surface": locator["surface"],
+        "locator_uri": locator["uri"],
+        "member_path": locator["uri"],
+        "sha256": sha256_bytes(raw),
+        "bytes": len(raw),
+        "authority": locator["authority"],
+        "access_mode": locator["access_mode"],
+        "status": locator["status"],
+        "version_ref": locator.get("version_ref"),
+        "content_hash": locator["content_hash"],
+    })
+
+
+def _descriptor_sort_key(descriptor: Mapping[str, Any]) -> tuple[bytes, int, bytes]:
+    return (
+        descriptor["resource_id"].encode("utf-8"),
+        descriptor["locator_ordinal"],
+        descriptor["locator_identity"].encode("ascii"),
+    )
+
+
+def _source_refusal(
+    code: str,
+    resource_id: object = None,
+    locator_ordinal: object = None,
+    generation_id: str | None = None,
+) -> ImmutableGenerationRefusal:
+    public_id = resource_id if isinstance(resource_id, str) and len(resource_id) <= 200 else None
+    ordinal = locator_ordinal if type(locator_ordinal) is int and locator_ordinal >= 0 else None
+    prefix = generation_id[:12] if isinstance(generation_id, str) and HEX.fullmatch(generation_id) else None
+    return ImmutableGenerationRefusal(
+        code,
+        resource_id=public_id,
+        locator_ordinal=ordinal,
+        generation_prefix=prefix,
+    )
+
+
+def prepare_source_members(
+    registry_snapshot: Any,
+    members: Mapping[str, bytes],
+    *,
+    generation_id: str | None = None,
+) -> PreparedSourceMembers:
+    """Validate and freeze the exact eligible-locator/source-member bijection."""
+
+    from . import registry
+
+    if not isinstance(registry_snapshot, registry.ValidatedSnapshot) or not isinstance(members, Mapping):
+        raise _source_refusal("source_bijection", generation_id=generation_id)
+    try:
+        validated = registry.validate_snapshot(
+            registry_snapshot.raw,
+            registry_snapshot.schema_raw,
+            expected_sha256=registry_snapshot.sha256,
+        )
+    except registry.RegistrySchemaError as exc:
+        raise _source_refusal("registry_schema", generation_id=generation_id) from exc
+    except registry.DuplicateResourceIdError as exc:
+        raise _source_refusal("source_bijection", generation_id=generation_id) from exc
+    except registry.RegistryError as exc:
+        raise _source_refusal("source_bijection", generation_id=generation_id) from exc
+    if validated.sha256 != registry_snapshot.sha256 or validated.value != registry_snapshot.value:
+        raise _source_refusal("source_bijection", generation_id=generation_id)
+
+    supplied: dict[str, bytes] = {}
+    for path, raw in members.items():
+        if not isinstance(path, str) or not isinstance(raw, bytes):
+            raise _source_refusal("source_bijection", generation_id=generation_id)
+        supplied[path] = bytes(raw)
+
+    resources = validated.value.get("resources") if isinstance(validated.value, Mapping) else None
+    if not isinstance(resources, tuple):
+        raise _source_refusal("source_bijection", generation_id=generation_id)
+    eligible: list[tuple[str, int, Mapping[str, Any]]] = []
+    resource_ids: set[str] = set()
+    for resource in resources:
+        if not isinstance(resource, Mapping):
+            raise _source_refusal("source_bijection", generation_id=generation_id)
+        resource_id = resource.get("id")
+        if not isinstance(resource_id, str) or resource_id in resource_ids:
+            raise _source_refusal("source_bijection", resource_id, generation_id=generation_id)
+        resource_ids.add(resource_id)
+        locators = resource.get("locators", ())
+        if not isinstance(locators, tuple):
+            raise _source_refusal("source_bijection", resource_id, generation_id=generation_id)
+        resource_eligible = 0
+        for ordinal, locator in enumerate(locators):
+            if not isinstance(locator, Mapping):
+                raise _source_refusal("source_bijection", resource_id, ordinal, generation_id)
+            validate_source_locator_structure(
+                locator,
+                resource_id=resource_id,
+                locator_ordinal=ordinal,
+                generation_id=generation_id,
+            )
+            if eligible_source_locator(locator):
+                resource_eligible += 1
+                eligible.append((resource_id, ordinal, locator))
+        if resource_eligible > 1:
+            raise _source_refusal("source_bijection", resource_id, generation_id=generation_id)
+
+    expected_paths = {locator["uri"] for _, _, locator in eligible}
+    if set(supplied) - expected_paths:
+        raise _source_refusal("extra_member", generation_id=generation_id)
+    if expected_paths - set(supplied):
+        raise _source_refusal("source_bijection", generation_id=generation_id)
+
+    descriptors: list[Mapping[str, Any]] = []
+    identities: set[str] = set()
+    source_paths: list[str] = []
+    fixed = fixed_member_paths()
+    reserved_roots = tuple(prefix[:-1] for prefix in SOURCE_RESERVED_PREFIXES)
+    for resource_id, ordinal, locator in eligible:
+        path = locator["uri"]
+        if path in source_paths:
+            raise _source_refusal("source_bijection", resource_id, ordinal, generation_id)
+        if (
+            any(_source_path_collision(path, candidate) for candidate in fixed)
+            or any(_source_path_collision(path, candidate) for candidate in GENERATION_CONTROL_PATHS)
+            or any(path == root or path.startswith(root + "/") for root in reserved_roots)
+            or any(_source_path_collision(path, candidate) for candidate in source_paths)
+        ):
+            raise _source_refusal("source_path", resource_id, ordinal, generation_id)
+        source_paths.append(path)
+        raw = supplied[path]
+        if sha256_bytes(raw) != locator["content_hash"]:
+            raise _source_refusal("source_member", resource_id, ordinal, generation_id)
+        descriptor = _source_descriptor(resource_id, ordinal, locator, raw)
+        if descriptor["locator_identity"] in identities:
+            raise _source_refusal("source_bijection", resource_id, ordinal, generation_id)
+        identities.add(descriptor["locator_identity"])
+        descriptors.append(descriptor)
+    descriptors.sort(key=_descriptor_sort_key)
+    frozen_members = MappingProxyType({descriptor["member_path"]: supplied[descriptor["member_path"]] for descriptor in descriptors})
+    return PreparedSourceMembers(validated.sha256, tuple(descriptors), frozen_members)
 
 
 def _duplicate_key(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -510,16 +776,11 @@ def _packaged(name: str) -> tuple[bytes, dict[str, Any]]:
 def verified_offline_catalog(control_schemas: pathlib.Path | None = None) -> Mapping[str, Mapping[str, Any]]:
     """Verify the six shipped schemas and, optionally, an exact installed copy."""
 
-    catalog_raw, catalog = _packaged("immutable-generation-schema-catalog-v5.json")
-    try:
-        if parse_canonical_json(catalog_raw) != catalog:
-            raise ImmutableGenerationRefusal("catalog_identity")
-    except ImmutableGenerationRefusal as exc:
-        raise ImmutableGenerationRefusal("catalog_identity") from exc
+    catalog_raw, catalog = _packaged(SCHEMA_CATALOG_FILENAME)
     if set(catalog) != {"schema", "path", "resolution_base", "network_retrieval", "entries"}:
         raise ImmutableGenerationRefusal("catalog_identity")
     if (
-        catalog.get("schema") != "gltch.immutable-generation-schema-catalog/0.5.0"
+        catalog.get("schema") != "gltch.immutable-generation-schema-catalog/0.5.1"
         or catalog.get("path") != "control/schemas/catalog.json"
         or catalog.get("resolution_base") != "control/schemas"
         or catalog.get("network_retrieval") != "forbidden"
@@ -591,7 +852,7 @@ def _descriptor(value: Mapping[str, Any], role: str, path: str, classification: 
 
 
 def verify_manifest(manifest: Mapping[str, Any], schemas: Mapping[str, Mapping[str, Any]] | None = None) -> None:
-    validate_schema(manifest, "https://gltch.invalid/schemas/immutable-generation-content-manifest/0.5.0", schemas)
+    validate_schema(manifest, CONTENT_MANIFEST_SCHEMA_ID, schemas)
     layout = GenerationLayout(pathlib.Path("."))
     for key, path in layout.registry.items():
         _descriptor(manifest["registry"][key], "registry." + key, path, "public" if key in {"schema", "resources"} else "operational")
@@ -623,23 +884,78 @@ def verify_manifest(manifest: Mapping[str, Any], schemas: Mapping[str, Mapping[s
             source = manifest["access_index"]["index"]
             if row.get("access_index_sha256") != source["sha256"] or row.get("access_index_bytes") != source["bytes"]:
                 raise ImmutableGenerationRefusal("lineage_identity")
+    source_members = manifest.get("source_members")
+    if not isinstance(source_members, list):
+        raise ImmutableGenerationRefusal("source_bijection")
+    paths: list[str] = []
+    identities: set[str] = set()
+    locator_keys: set[tuple[str, int]] = set()
+    descriptors: set[bytes] = set()
+    for row in source_members:
+        if not isinstance(row, Mapping):
+            raise ImmutableGenerationRefusal("source_bijection")
+        resource_id, ordinal = row.get("resource_id"), row.get("locator_ordinal")
+        path, locator_uri = row.get("member_path"), row.get("locator_uri")
+        if path != locator_uri:
+            raise _source_refusal("source_bijection", resource_id, ordinal)
+        if row.get("sha256") != row.get("content_hash"):
+            raise _source_refusal("source_member", resource_id, ordinal)
+        if not _source_path_allowed(path):
+            raise _source_refusal("source_path", resource_id, ordinal)
+        if (
+            any(_source_path_collision(path, candidate) for candidate in fixed_member_paths())
+            or any(_source_path_collision(path, candidate) for candidate in GENERATION_CONTROL_PATHS)
+            or any(path == prefix[:-1] or path.startswith(prefix) for prefix in SOURCE_RESERVED_PREFIXES)
+            or any(_source_path_collision(path, candidate) for candidate in paths)
+        ):
+            raise _source_refusal("source_path", resource_id, ordinal)
+        key = (resource_id, ordinal)
+        identity = row.get("locator_identity")
+        canonical = jcs(dict(row))
+        if key in locator_keys or identity in identities or canonical in descriptors:
+            raise _source_refusal("source_bijection", resource_id, ordinal)
+        locator_keys.add(key)
+        identities.add(identity)
+        descriptors.add(canonical)
+        paths.append(path)
+    if source_members != sorted(source_members, key=_descriptor_sort_key):
+        raise ImmutableGenerationRefusal("source_bijection")
 
 
 def _manifest_descriptors(manifest: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    return [*manifest["registry"].values(), *manifest["access_index"].values(), *manifest["mirrors"], *manifest["retained_evidence"].values(), *manifest["lineage_evidence"]]
+    return [
+        *manifest["registry"].values(),
+        *manifest["access_index"].values(),
+        *manifest["mirrors"],
+        *manifest["retained_evidence"].values(),
+        *manifest["lineage_evidence"],
+        *manifest["source_members"],
+    ]
 
 
 def _verify_descriptor_bytes(root: pathlib.Path, manifest: Mapping[str, Any]) -> Mapping[str, bytes]:
     descriptors = _manifest_descriptors(manifest)
-    paths = [descriptor["path"] for descriptor in descriptors]
+    paths = [descriptor.get("path", descriptor.get("member_path")) for descriptor in descriptors]
     if len(paths) != len(set(paths)):
         raise ImmutableGenerationRefusal("member_identity")
     contents: dict[str, bytes] = {}
     for descriptor in descriptors:
-        raw = _safe_read(root, descriptor["path"], "member_identity")
+        path = descriptor.get("path", descriptor.get("member_path"))
+        is_source = "resource_id" in descriptor
+        code = "source_member" if is_source else "member_identity"
+        raw = _safe_read(root, path, code)
         if len(raw) != descriptor["bytes"] or sha256_bytes(raw) != descriptor["sha256"]:
+            if is_source:
+                raise _source_refusal(
+                    "source_member",
+                    descriptor.get("resource_id"),
+                    descriptor.get("locator_ordinal"),
+                )
             raise ImmutableGenerationRefusal("member_identity")
-        contents[descriptor["role"]] = raw
+        content_key = descriptor.get("role")
+        if content_key is None:
+            content_key = "source:" + descriptor["locator_identity"]
+        contents[content_key] = raw
     if contents["mirror.registry"] != contents["registry.resources"]:
         raise ImmutableGenerationRefusal("mirror_identity")
     if contents["mirror.access_index"] != contents["access_index.index"]:
@@ -648,7 +964,7 @@ def _verify_descriptor_bytes(root: pathlib.Path, manifest: Mapping[str, Any]) ->
 
 
 def _verify_members(root: pathlib.Path, manifest: Mapping[str, Any]) -> Mapping[str, bytes]:
-    paths = [descriptor["path"] for descriptor in _manifest_descriptors(manifest)]
+    paths = [descriptor.get("path", descriptor.get("member_path")) for descriptor in _manifest_descriptors(manifest)]
     expected = {"manifest.json", "generation-receipt.json", "generation-envelope.json", *paths}
     try:
         actual = {child.relative_to(root).as_posix() for child in root.rglob("*") if child.is_file() or child.is_symlink() or _is_reparse(os.lstat(child))}
@@ -660,6 +976,101 @@ def _verify_members(root: pathlib.Path, manifest: Mapping[str, Any]) -> Mapping[
     for directory in directories:
         _safe_path(root, directory.relative_to(root).as_posix(), directory=True)
     return _verify_descriptor_bytes(root, manifest)
+
+
+def verify_source_bijection(
+    manifest: Mapping[str, Any],
+    registry_snapshot: Any,
+    root: pathlib.Path,
+    *,
+    generation_id: str | None = None,
+) -> PreparedSourceMembers:
+    """Bind manifest descriptors and actual files to the validated Registry."""
+
+    verify_manifest(manifest)
+    supplied: dict[str, bytes] = {}
+    for descriptor in manifest.get("source_members", []):
+        if not isinstance(descriptor, Mapping):
+            raise _source_refusal("source_bijection", generation_id=generation_id)
+        path = descriptor.get("member_path")
+        if not isinstance(path, str) or path in supplied:
+            raise _source_refusal(
+                "source_bijection",
+                descriptor.get("resource_id"),
+                descriptor.get("locator_ordinal"),
+                generation_id,
+            )
+        supplied[path] = _safe_read(root, path, "source_member")
+    prepared = prepare_source_members(
+        registry_snapshot,
+        supplied,
+        generation_id=generation_id,
+    )
+    expected = [dict(descriptor) for descriptor in prepared.descriptors]
+    actual = manifest.get("source_members")
+    if actual != expected:
+        if isinstance(actual, list) and len(actual) == len(expected) == 1:
+            observed, derived = actual[0], expected[0]
+            if (
+                isinstance(observed, Mapping)
+                and observed.get("member_path") == derived["member_path"]
+                and any(observed.get(field) != derived[field] for field in ("sha256", "bytes", "content_hash"))
+            ):
+                raise _source_refusal(
+                    "source_member",
+                    derived["resource_id"],
+                    derived["locator_ordinal"],
+                    generation_id,
+                )
+        raise _source_refusal("source_bijection", generation_id=generation_id)
+    return prepared
+
+
+def verify_generation_zero(
+    manifest: Mapping[str, Any],
+    attestation: Mapping[str, Any],
+    registry_snapshot: Any,
+    members: Mapping[str, bytes],
+) -> Mapping[str, int | str]:
+    """Verify the explicit empty-source generation-zero contract in memory."""
+
+    try:
+        verify_manifest(manifest)
+        validate_schema(attestation, ZERO_ATTESTATION_SCHEMA_ID)
+        if not isinstance(members, Mapping) or set(members) != set(fixed_member_paths()):
+            raise ImmutableGenerationRefusal("zero_equality")
+        for descriptor in _manifest_descriptors(manifest):
+            if "resource_id" in descriptor:
+                raise ImmutableGenerationRefusal("zero_equality")
+            path = descriptor["path"]
+            raw = members.get(path)
+            if not isinstance(raw, bytes) or len(raw) != descriptor["bytes"] or sha256_bytes(raw) != descriptor["sha256"]:
+                raise ImmutableGenerationRefusal("zero_equality")
+        prepared = prepare_source_members(registry_snapshot, {})
+        if prepared.descriptors or manifest.get("source_members") != [] or attestation.get("source_members") != []:
+            raise ImmutableGenerationRefusal("zero_equality")
+        for field in ("registry", "access_index", "mirrors", "source_members", "retained_evidence", "lineage_evidence"):
+            if attestation.get(field) != manifest.get(field):
+                raise ImmutableGenerationRefusal("zero_equality")
+        manifest_raw = jcs(manifest)
+        if (
+            attestation.get("zero_manifest_bytes") != len(manifest_raw)
+            or attestation.get("zero_manifest_sha256") != sha256_bytes(manifest_raw)
+        ):
+            raise ImmutableGenerationRefusal("zero_equality")
+        attestation_raw = jcs(attestation)
+        return MappingProxyType({
+            "zero_manifest_sha256": sha256_bytes(manifest_raw),
+            "zero_manifest_bytes": len(manifest_raw),
+            "zero_attestation_sha256": sha256_bytes(attestation_raw),
+            "zero_attestation_bytes": len(attestation_raw),
+        })
+    except ImmutableGenerationRefusal as exc:
+        if exc.code == "zero_equality":
+            raise
+        raise ImmutableGenerationRefusal("zero_equality") from exc
+    except Exception as exc:
+        raise ImmutableGenerationRefusal("zero_equality") from exc
 
 
 @dataclass(frozen=True)
@@ -701,11 +1112,11 @@ def verify_bundle(*, manifest: Mapping[str, Any], receipt: Mapping[str, Any], en
         if not isinstance(zero_manifest, Mapping) or not isinstance(attestation, Mapping):
             raise ImmutableGenerationRefusal("zero_equality")
         verify_manifest(zero_manifest, available)
-        validate_schema(attestation, "https://gltch.invalid/schemas/generation-zero-attestation/0.5.0", available)
+        validate_schema(attestation, ZERO_ATTESTATION_SCHEMA_ID, available)
         zero_hash = sha256_jcs(zero_manifest)
         if attestation.get("zero_manifest_sha256") != zero_hash or attestation.get("zero_manifest_bytes") != len(jcs(zero_manifest)):
             raise ImmutableGenerationRefusal("zero_equality")
-        for field in ("registry", "access_index", "mirrors", "retained_evidence", "lineage_evidence"):
+        for field in ("registry", "access_index", "mirrors", "source_members", "retained_evidence", "lineage_evidence"):
             if attestation.get(field) != zero_manifest.get(field):
                 raise ImmutableGenerationRefusal("zero_equality")
         if payload.get("layout") == "legacy_fixed" and (payload.get("zero_manifest_sha256") != zero_hash or payload.get("zero_manifest_bytes") != len(jcs(zero_manifest)) or payload.get("zero_attestation_sha256") != sha256_jcs(attestation)):
@@ -717,7 +1128,7 @@ def verify_bundle(*, manifest: Mapping[str, Any], receipt: Mapping[str, Any], en
             raise ImmutableGenerationRefusal("marker_identity")
         if not isinstance(zero_manifest, Mapping) or not isinstance(attestation, Mapping):
             raise ImmutableGenerationRefusal("marker_identity")
-        packaged_catalog = _packaged("immutable-generation-schema-catalog-v5.json")[1]
+        packaged_catalog = _packaged(SCHEMA_CATALOG_FILENAME)[1]
         if catalog is not None and catalog != packaged_catalog:
             raise ImmutableGenerationRefusal("catalog_identity")
         marker_payload = marker["payload"]
@@ -869,6 +1280,7 @@ class ResolvedView:
     access_snapshot: Any = None
     continuity_root: pathlib.Path | None = None
     continuity_identity: tuple[int, int, int] | None = None
+    source_members: tuple[Mapping[str, Any], ...] = ()
 
 
 def _continuity_root_identity(root: pathlib.Path) -> tuple[int, int, int]:
@@ -1040,17 +1452,33 @@ def _verify_zero_and_marker(layout: GenerationLayout, schemas: Mapping[str, Mapp
         raise ImmutableGenerationRefusal("marker_identity")
     verify_manifest(zero, schemas)
     _verify_descriptor_bytes(layout.home, zero)
-    validate_schema(attestation, "https://gltch.invalid/schemas/generation-zero-attestation/0.5.0", schemas)
+    validate_schema(attestation, ZERO_ATTESTATION_SCHEMA_ID, schemas)
     zero_hash = sha256_jcs(zero)
     if attestation.get("zero_manifest_sha256") != zero_hash or attestation.get("zero_manifest_bytes") != len(jcs(zero)):
         raise ImmutableGenerationRefusal("zero_equality")
-    for field in ("registry", "access_index", "mirrors", "retained_evidence", "lineage_evidence"):
+    for field in ("registry", "access_index", "mirrors", "source_members", "retained_evidence", "lineage_evidence"):
         if attestation.get(field) != zero.get(field):
             raise ImmutableGenerationRefusal("zero_equality")
+    try:
+        from . import registry
+        registry_snapshot = registry._validate_installed_snapshot_at(
+            layout.home,
+            expected={key: zero["registry"][key]["sha256"] for key in layout.registry},
+            generation_id=None,
+        )
+        prepared = verify_source_bijection(zero, registry_snapshot, layout.home)
+        if prepared.descriptors or zero.get("source_members") != [] or attestation.get("source_members") != []:
+            raise ImmutableGenerationRefusal("zero_equality")
+    except ImmutableGenerationRefusal as exc:
+        if exc.code == "zero_equality":
+            raise
+        raise ImmutableGenerationRefusal("zero_equality") from exc
+    except Exception as exc:
+        raise ImmutableGenerationRefusal("zero_equality") from exc
     validate_schema(marker, "https://gltch.invalid/schemas/immutable-migration-marker/0.5.0", schemas)
     if marker.get("payload_sha256") != sha256_jcs(marker.get("payload")):
         raise ImmutableGenerationRefusal("marker_identity")
-    catalog_value = _packaged("immutable-generation-schema-catalog-v5.json")[1]
+    catalog_value = _packaged(SCHEMA_CATALOG_FILENAME)[1]
     payload = marker["payload"]
     if payload.get("zero_manifest_sha256") != zero_hash or payload.get("zero_manifest_bytes") != len(jcs(zero)) or payload.get("zero_attestation_sha256") != sha256_jcs(attestation) or payload.get("legacy_pointer_sha256") != sha256_jcs(legacy_pointer) or payload.get("schema_catalog_sha256") != sha256_jcs(catalog_value):
         raise ImmutableGenerationRefusal("marker_identity")
@@ -1060,7 +1488,7 @@ def _verify_zero_and_marker(layout: GenerationLayout, schemas: Mapping[str, Mapp
     return zero, attestation, marker, sha256_bytes(marker_raw)
 
 
-def _verify_generation(layout: GenerationLayout, pointer: Mapping[str, Any], pointer_raw: bytes, history: Mapping[str, HistoryEntry], schemas: Mapping[str, Mapping[str, Any]], visited: set[str]) -> tuple[Any, Any]:
+def _verify_generation(layout: GenerationLayout, pointer: Mapping[str, Any], pointer_raw: bytes, history: Mapping[str, HistoryEntry], schemas: Mapping[str, Mapping[str, Any]], visited: set[str]) -> tuple[Any, Any, PreparedSourceMembers]:
     payload = pointer["payload"]
     generation_id = payload.get("generation_id")
     if not isinstance(generation_id, str) or generation_id in visited:
@@ -1105,7 +1533,13 @@ def _verify_generation(layout: GenerationLayout, pointer: Mapping[str, Any], poi
     access_snapshot = access_index._validate_installed_snapshot_at(directory, registry_snapshot.value, expected={key: manifest["access_index"][key]["sha256"] for key in layout.access_index}, generation_id=generation_id)
     if registry_snapshot.raw != contents["registry.resources"] or access_snapshot.raw != contents["access_index.index"]:
         raise ImmutableGenerationRefusal("member_identity")
-    return registry_snapshot, access_snapshot
+    prepared_sources = verify_source_bijection(
+        manifest,
+        registry_snapshot,
+        directory,
+        generation_id=generation_id,
+    )
+    return registry_snapshot, access_snapshot, prepared_sources
 
 
 def resolve_generation_view(home: str | pathlib.Path) -> ResolvedView:
@@ -1163,7 +1597,7 @@ def _resolve_generation_view(root: pathlib.Path) -> ResolvedView:
             "legacy_fixed", root, root, None, sha256_bytes(pointer_raw),
             marker_hash, registry_snapshot, access_snapshot, root, root_identity,
         )
-    registry_snapshot, access_snapshot = _verify_generation(layout, pointer, pointer_raw, history, schemas, set())
+    registry_snapshot, access_snapshot, prepared_sources = _verify_generation(layout, pointer, pointer_raw, history, schemas, set())
     if rollback["payload"]["layout"] == "legacy_fixed":
         if rollback != legacy_pointer:
             raise ImmutableGenerationRefusal("pointer_identity")
@@ -1174,4 +1608,5 @@ def _resolve_generation_view(root: pathlib.Path) -> ResolvedView:
     return ResolvedView(
         "immutable", directory, directory, generation_id, sha256_bytes(pointer_raw),
         marker_hash, registry_snapshot, access_snapshot, root, root_identity,
+        tuple(prepared_sources.descriptors),
     )

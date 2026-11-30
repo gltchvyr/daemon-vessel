@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping
 
+from jsonschema import Draft202012Validator
+
 from . import access_index, crossing, immutable_generation as ig, registry
 
 
@@ -133,6 +135,51 @@ class MigrationResult:
     view: ig.ResolvedView
 
 
+@dataclass(frozen=True)
+class GenerationIdentityObjects:
+    receipt: Mapping[str, Any]
+    envelope: Mapping[str, Any]
+    generation_id: str
+    manifest_raw: bytes
+    receipt_raw: bytes
+    envelope_raw: bytes
+
+
+def construct_generation_identity_objects(
+    manifest: Mapping[str, Any],
+    previous_pointer_sha256: str,
+) -> GenerationIdentityObjects:
+    """Construct the acyclic manifest/receipt/envelope identity chain."""
+
+    if not isinstance(previous_pointer_sha256, str) or ig.HEX.fullmatch(previous_pointer_sha256) is None:
+        raise _refuse("receipt_predecessor")
+    ig.verify_manifest(manifest)
+    manifest_raw = ig.jcs(manifest)
+    receipt: Mapping[str, Any] = {
+        "schema": "gltch.immutable-generation-receipt/0.5.0",
+        "content_manifest_sha256": ig.sha256_bytes(manifest_raw),
+        "previous_pointer_sha256": previous_pointer_sha256,
+        "eligibility": "completely_validated_eligible_for_reviewed_activation",
+    }
+    receipt_raw = ig.jcs(receipt)
+    ig.validate_schema(receipt, "https://gltch.invalid/schemas/immutable-generation-receipt/0.5.0")
+    envelope: Mapping[str, Any] = {
+        "schema": "gltch.immutable-generation-envelope/0.5.0",
+        "content_manifest_sha256": ig.sha256_bytes(manifest_raw),
+        "generation_receipt_sha256": ig.sha256_bytes(receipt_raw),
+    }
+    envelope_raw = ig.jcs(envelope)
+    ig.validate_schema(envelope, "https://gltch.invalid/schemas/immutable-generation-envelope/0.5.0")
+    return GenerationIdentityObjects(
+        receipt,
+        envelope,
+        ig.sha256_bytes(envelope_raw),
+        manifest_raw,
+        receipt_raw,
+        envelope_raw,
+    )
+
+
 def _refuse(code: str = "hard_refusal") -> ig.ImmutableGenerationRefusal:
     return ig.ImmutableGenerationRefusal(code)
 
@@ -233,23 +280,20 @@ def _descriptor(role: str, path: str, classification: str, raw: bytes) -> dict[s
     }
 
 
-def required_member_paths() -> tuple[str, ...]:
-    layout = ig.GenerationLayout(pathlib.Path("."))
-    return (
-        *layout.registry.values(),
-        *layout.access_index.values(),
-        *layout.mirrors.values(),
-        *layout.evidence.values(),
-        "evidence/git-lineage.json",
-        "evidence/materialization.json",
-    )
+def required_member_paths(
+    prepared_sources: ig.PreparedSourceMembers | None = None,
+) -> tuple[str, ...]:
+    fixed = ig.fixed_member_paths()
+    if prepared_sources is None:
+        return fixed
+    return (*fixed, *(descriptor["member_path"] for descriptor in prepared_sources.descriptors))
 
 
 def _freeze_bytes(members: Mapping[str, bytes]) -> Mapping[str, bytes]:
-    if not isinstance(members, Mapping) or set(members) != set(required_member_paths()):
+    if not isinstance(members, Mapping) or set(members) != set(ig.fixed_member_paths()):
         raise _refuse("member_identity")
     result: dict[str, bytes] = {}
-    for path in required_member_paths():
+    for path in ig.fixed_member_paths():
         ig._safe_relative(path)
         raw = members.get(path)
         if not isinstance(raw, bytes):
@@ -258,10 +302,60 @@ def _freeze_bytes(members: Mapping[str, bytes]) -> Mapping[str, bytes]:
     return MappingProxyType(result)
 
 
-def construct_manifest(members: Mapping[str, bytes]) -> Mapping[str, Any]:
-    """Construct the exact Registry/Index/evidence V5R1 inventory."""
+def construct_manifest(
+    members: Mapping[str, bytes],
+    *,
+    prepared_sources: ig.PreparedSourceMembers | None = None,
+    _registry_snapshot: registry.ValidatedSnapshot | None = None,
+) -> Mapping[str, Any]:
+    """Construct the exact V5R2R1 fixed-plus-Registry-derived inventory."""
 
     frozen = _freeze_bytes(members)
+    if _registry_snapshot is None:
+        registry_snapshot = _validate_domain_members(frozen)
+    else:
+        layout = ig.GenerationLayout(pathlib.Path("."))
+        registry_snapshot = registry.validate_snapshot(
+            frozen[layout.registry["resources"]],
+            frozen[layout.registry["schema"]],
+            expected_sha256=ig.sha256_bytes(frozen[layout.registry["resources"]]),
+        )
+        try:
+            access_value = json.loads(frozen[layout.access_index["index"]].decode("utf-8"))
+            access_schema = json.loads(frozen[layout.access_index["schema"]].decode("utf-8"))
+            Draft202012Validator.check_schema(access_schema)
+            if list(Draft202012Validator(access_schema).iter_errors(access_value)):
+                raise _refuse("member_identity")
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise _refuse("member_identity") from exc
+        access_sha256 = ig.sha256_bytes(frozen[layout.access_index["index"]])
+        if (
+            registry_snapshot.raw != _registry_snapshot.raw
+            or registry_snapshot.schema_raw != _registry_snapshot.schema_raw
+            or registry_snapshot.sha256 != _registry_snapshot.sha256
+        ):
+            raise _refuse("member_identity")
+        if (
+            frozen[layout.registry["digest"]] != f"{registry_snapshot.sha256}\n".encode("ascii")
+            or frozen[layout.access_index["digest"]] != f"{access_sha256}\n".encode("ascii")
+            or frozen[layout.access_index["receipt_digest"]]
+            != f"{ig.sha256_bytes(frozen[layout.access_index['receipt']])}\n".encode("ascii")
+        ):
+            raise _refuse("member_identity")
+    if prepared_sources is None:
+        sources = ig.prepare_source_members(registry_snapshot, {})
+    else:
+        if not isinstance(prepared_sources, ig.PreparedSourceMembers):
+            raise _refuse("source_bijection")
+        if registry_snapshot.sha256 != prepared_sources.registry_sha256:
+            raise _refuse("source_bijection")
+        sources = ig.prepare_source_members(registry_snapshot, prepared_sources.members)
+        if (
+            sources.registry_sha256 != prepared_sources.registry_sha256
+            or [dict(row) for row in sources.descriptors]
+            != [dict(row) for row in prepared_sources.descriptors]
+        ):
+            raise _refuse("source_bijection")
     layout = ig.GenerationLayout(pathlib.Path("."))
     registry_members = {
         key: _descriptor(
@@ -282,7 +376,7 @@ def construct_manifest(members: Mapping[str, bytes]) -> Mapping[str, Any]:
         for key, path in layout.access_index.items()
     }
     manifest: dict[str, Any] = {
-        "schema": "gltch.immutable-generation-content-manifest/0.5.0",
+        "schema": ig.CONTENT_MANIFEST_SCHEMA_NAME,
         "registry": registry_members,
         "access_index": access_members,
         "mirrors": [
@@ -317,14 +411,29 @@ def construct_manifest(members: Mapping[str, bytes]) -> Mapping[str, Any]:
                 "access_index_bytes": access_members["index"]["bytes"],
             },
         ],
+        "source_members": [dict(descriptor) for descriptor in sources.descriptors],
     }
     ig.verify_manifest(manifest)
     if frozen[layout.mirrors["registry"]] != frozen[layout.registry["resources"]]:
         raise _refuse("mirror_identity")
     if frozen[layout.mirrors["access_index"]] != frozen[layout.access_index["index"]]:
         raise _refuse("mirror_identity")
-    _validate_domain_members(frozen)
     return manifest
+
+
+def construct_manifest_from_validated_snapshots(
+    members: Mapping[str, bytes],
+    registry_snapshot: registry.ValidatedSnapshot,
+    *,
+    prepared_sources: ig.PreparedSourceMembers | None = None,
+) -> Mapping[str, Any]:
+    """Conformance boundary for already validated immutable snapshots."""
+
+    return construct_manifest(
+        members,
+        prepared_sources=prepared_sources,
+        _registry_snapshot=registry_snapshot,
+    )
 
 
 def _json_object(raw: bytes, code: str) -> Mapping[str, Any]:
@@ -337,7 +446,7 @@ def _json_object(raw: bytes, code: str) -> Mapping[str, Any]:
     return value
 
 
-def _validate_domain_members(members: Mapping[str, bytes]) -> None:
+def _validate_domain_members(members: Mapping[str, bytes]) -> registry.ValidatedSnapshot:
     layout = ig.GenerationLayout(pathlib.Path("."))
     registry_raw = members[layout.registry["resources"]]
     registry_schema = members[layout.registry["schema"]]
@@ -364,6 +473,7 @@ def _validate_domain_members(members: Mapping[str, bytes]) -> None:
     if index_receipt.get("index_sha256") != index_sha or index_receipt.get("schema_sha256") != index_schema_sha:
         raise _refuse("member_identity")
     access_index.validate_snapshot(index_raw, index_schema, snapshot.value, expected_sha256=index_sha)
+    return snapshot
 
 
 def _validate_pointer(pointer: Mapping[str, Any]) -> None:
@@ -375,28 +485,21 @@ def _validate_pointer(pointer: Mapping[str, Any]) -> None:
 def construct_generation(
     members: Mapping[str, bytes],
     previous_pointer: Mapping[str, Any],
+    *,
+    prepared_sources: ig.PreparedSourceMembers | None = None,
 ) -> GenerationCandidate:
     """Build a fully validated, byte-deterministic immutable generation."""
 
     _validate_pointer(previous_pointer)
-    frozen = _freeze_bytes(members)
-    manifest = construct_manifest(dict(frozen))
-    manifest_raw = ig.jcs(manifest)
+    frozen_fixed = _freeze_bytes(members)
+    manifest = construct_manifest(dict(frozen_fixed), prepared_sources=prepared_sources)
+    source_members = {} if prepared_sources is None else dict(prepared_sources.members)
+    frozen = MappingProxyType({**dict(frozen_fixed), **source_members})
     previous_hash = ig.sha256_jcs(previous_pointer)
-    receipt: Mapping[str, Any] = {
-        "schema": "gltch.immutable-generation-receipt/0.5.0",
-        "content_manifest_sha256": ig.sha256_bytes(manifest_raw),
-        "previous_pointer_sha256": previous_hash,
-        "eligibility": "completely_validated_eligible_for_reviewed_activation",
-    }
-    receipt_raw = ig.jcs(receipt)
-    envelope: Mapping[str, Any] = {
-        "schema": "gltch.immutable-generation-envelope/0.5.0",
-        "content_manifest_sha256": ig.sha256_bytes(manifest_raw),
-        "generation_receipt_sha256": ig.sha256_bytes(receipt_raw),
-    }
-    envelope_raw = ig.jcs(envelope)
-    generation_id = ig.sha256_bytes(envelope_raw)
+    identity = construct_generation_identity_objects(manifest, previous_hash)
+    receipt, envelope = identity.receipt, identity.envelope
+    manifest_raw, receipt_raw, envelope_raw = identity.manifest_raw, identity.receipt_raw, identity.envelope_raw
+    generation_id = identity.generation_id
     payload: Mapping[str, Any] = {
         "schema": "gltch.active-generation/0.5.0",
         "layout": "immutable",
@@ -436,12 +539,12 @@ def prepare_generation_zero(home: str | pathlib.Path) -> GenerationZeroPlan:
     manifest = construct_manifest(dict(members))
     manifest_raw = ig.jcs(manifest)
     attestation: Mapping[str, Any] = {
-        "schema": "gltch.generation-zero-attestation/0.5.0",
+        "schema": ig.ZERO_ATTESTATION_SCHEMA_NAME,
         "layout": "legacy_fixed",
         "zero_manifest_path": "control/generation-zero-content-manifest.json",
         "zero_manifest_bytes": len(manifest_raw),
         "zero_manifest_sha256": ig.sha256_bytes(manifest_raw),
-        **{field: manifest[field] for field in ("registry", "access_index", "mirrors", "retained_evidence", "lineage_evidence")},
+        **{field: manifest[field] for field in ("registry", "access_index", "mirrors", "source_members", "retained_evidence", "lineage_evidence")},
     }
     attestation_raw = ig.jcs(attestation)
     payload: Mapping[str, Any] = {
@@ -456,7 +559,7 @@ def prepare_generation_zero(home: str | pathlib.Path) -> GenerationZeroPlan:
     pointer: Mapping[str, Any] = {"payload": payload, "payload_sha256": ig.sha256_jcs(payload)}
     pointer_raw = ig.jcs(pointer)
     _validate_pointer(pointer)
-    ig.validate_schema(attestation, "https://gltch.invalid/schemas/generation-zero-attestation/0.5.0")
+    ig.validate_schema(attestation, ig.ZERO_ATTESTATION_SCHEMA_ID)
     for descriptor in ig._manifest_descriptors(manifest):
         raw = members[descriptor["path"]]
         if len(raw) != descriptor["bytes"] or ig.sha256_bytes(raw) != descriptor["sha256"]:
@@ -1117,6 +1220,12 @@ def _validate_generation_directory(candidate: GenerationCandidate, root: pathlib
         expected={key: manifest["access_index"][key]["sha256"] for key in ig.GenerationLayout(root).access_index},
         generation_id=candidate.generation_id,
     )
+    ig.verify_source_bijection(
+        manifest,
+        registry_snapshot,
+        root,
+        generation_id=candidate.generation_id,
+    )
 
 
 def _flush_tree_directories(root: pathlib.Path) -> None:
@@ -1229,7 +1338,7 @@ def publish_generation(
 
 
 def _publish_packaged_schemas(layout: ig.GenerationLayout, fault: FaultHook) -> None:
-    catalog_raw, catalog = ig._packaged("immutable-generation-schema-catalog-v5.json")
+    catalog_raw, catalog = ig._packaged(ig.SCHEMA_CATALOG_FILENAME)
     for entry in catalog["entries"]:
         raw, _ = ig._packaged(entry["filename"])
         _publish_file_new(layout.schemas / entry["filename"], raw, f"schema.{entry['filename']}", fault)
@@ -1238,7 +1347,7 @@ def _publish_packaged_schemas(layout: ig.GenerationLayout, fault: FaultHook) -> 
 
 
 def _marker(plan: GenerationZeroPlan) -> tuple[Mapping[str, Any], bytes]:
-    _, catalog = ig._packaged("immutable-generation-schema-catalog-v5.json")
+    _, catalog = ig._packaged(ig.SCHEMA_CATALOG_FILENAME)
     payload: Mapping[str, Any] = {
         "schema": "gltch.immutable-migration-marker/0.5.0",
         "zero_manifest_path": "control/generation-zero-content-manifest.json",
@@ -1321,6 +1430,7 @@ def prepare_later_generation(
     home: str | pathlib.Path,
     members: Mapping[str, bytes],
     *,
+    prepared_sources: ig.PreparedSourceMembers | None = None,
     real_home: str | pathlib.Path | None = None,
 ) -> GenerationCandidate:
     root = assert_synthetic_home(home, real_home=real_home)
@@ -1331,7 +1441,11 @@ def prepare_later_generation(
             raw, pointer = ig._canonical_from(layout.control, "active-generation.json", "pointer_identity")
             if not isinstance(pointer, Mapping) or ig.sha256_bytes(raw) != ig.sha256_jcs(pointer):
                 raise _refuse("pointer_identity")
-            return construct_generation(members, pointer)
+            return construct_generation(
+                members,
+                pointer,
+                prepared_sources=prepared_sources,
+            )
 
 
 def activate_generation(

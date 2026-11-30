@@ -1,0 +1,155 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gltch.invalid/schemas/immutable-generation-content-manifest/0.5.1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "registry", "access_index", "mirrors", "source_members", "retained_evidence", "lineage_evidence"],
+  "properties": {
+    "schema": {"const": "gltch.immutable-generation-content-manifest/0.5.1"},
+    "registry": {"$ref": "#/$defs/registry"},
+    "access_index": {"$ref": "#/$defs/access"},
+    "mirrors": {"$ref": "#/$defs/mirrors"},
+    "source_members": {"$ref": "#/$defs/source_members"},
+    "retained_evidence": {"$ref": "#/$defs/evidence_set"},
+    "lineage_evidence": {"$ref": "#/$defs/lineages"}
+  },
+  "$defs": {
+    "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "path": {"type": "string", "pattern": "^(?!/)(?!.*(?:^|/)\\.?(?:/|$))(?!.*//)[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*$"},
+    "descriptor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "path", "sha256", "bytes", "classification"],
+      "properties": {
+        "role": {"type": "string"},
+        "path": {"$ref": "#/$defs/path"},
+        "sha256": {"$ref": "#/$defs/hash"},
+        "bytes": {"type": "integer", "minimum": 0},
+        "classification": {"enum": ["public", "operational", "restricted"]}
+      }
+    },
+    "fixed": {"allOf": [{"$ref": "#/$defs/descriptor"}]},
+    "registry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "resources", "digest", "receipt"],
+      "properties": {
+        "schema": {"$ref": "#/$defs/registry_schema"},
+        "resources": {"$ref": "#/$defs/registry_resources"},
+        "digest": {"$ref": "#/$defs/registry_digest"},
+        "receipt": {"$ref": "#/$defs/registry_receipt"}
+      }
+    },
+    "access": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "index", "digest", "receipt", "receipt_digest"],
+      "properties": {
+        "schema": {"$ref": "#/$defs/access_schema"},
+        "index": {"$ref": "#/$defs/access_index"},
+        "digest": {"$ref": "#/$defs/access_digest"},
+        "receipt": {"$ref": "#/$defs/access_receipt"},
+        "receipt_digest": {"$ref": "#/$defs/access_receipt_digest"}
+      }
+    },
+    "registry_schema": {"allOf": [{"$ref": "#/$defs/fixed"}, {"properties": {"role": {"const": "registry.schema"}, "path": {"const": "contracts/resource-registry.schema.json"}, "classification": {"const": "public"}}}]},
+    "registry_resources": {"allOf": [{"$ref": "#/$defs/fixed"}, {"properties": {"role": {"const": "registry.resources"}, "path": {"const": "registry/resources.json"}, "classification": {"const": "public"}}}]},
+    "registry_digest": {"allOf": [{"$ref": "#/$defs/fixed"}, {"properties": {"role": {"const": "registry.digest"}, "path": {"const": "registry/resources.sha256"}, "bytes": {"const": 65}, "classification": {"const": "operational"}}}]},
+    "registry_receipt": {"allOf": [{"$ref": "#/$defs/fixed"}, {"properties": {"role": {"const": "registry.receipt"}, "path": {"const": "registry/install-receipt.json"}, "classification": {"const": "operational"}}}]},
+    "access_schema": {"allOf": [{"$ref": "#/$defs/fixed"}, {"properties": {"role": {"const": "access_index.schema"}, "path": {"const": "contracts/access-index.schema.json"}, "classification": {"const": "public"}}}]},
+    "access_index": {"allOf": [{"$ref": "#/$defs/fixed"}, {"properties": {"role": {"const": "access_index.index"}, "path": {"const": "index/access-index.json"}, "classification": {"const": "public"}}}]},
+    "access_digest": {"allOf": [{"$ref": "#/$defs/fixed"}, {"properties": {"role": {"const": "access_index.digest"}, "path": {"const": "index/access-index.sha256"}, "bytes": {"const": 65}, "classification": {"const": "operational"}}}]},
+    "access_receipt": {"allOf": [{"$ref": "#/$defs/fixed"}, {"properties": {"role": {"const": "access_index.receipt"}, "path": {"const": "index/install-receipt.json"}, "classification": {"const": "operational"}}}]},
+    "access_receipt_digest": {"allOf": [{"$ref": "#/$defs/fixed"}, {"properties": {"role": {"const": "access_index.receipt_digest"}, "path": {"const": "index/install-receipt.sha256"}, "bytes": {"const": 65}, "classification": {"const": "operational"}}}]},
+    "mirrors": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {"$ref": "#/$defs/mirror"},
+      "allOf": [
+        {"contains": {"properties": {"id": {"const": "registry"}}, "required": ["id"]}},
+        {"contains": {"properties": {"id": {"const": "access_index"}}, "required": ["id"]}}
+      ]
+    },
+    "mirror": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "role", "path", "sha256", "bytes", "classification", "source_role"],
+          "properties": {
+            "id": {"const": "registry"}, "role": {"const": "mirror.registry"}, "path": {"const": "mirrors/registry/resources.json"},
+            "sha256": {"$ref": "#/$defs/hash"}, "bytes": {"type": "integer", "minimum": 0}, "classification": {"const": "operational"}, "source_role": {"const": "registry.resources"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "role", "path", "sha256", "bytes", "classification", "source_role"],
+          "properties": {
+            "id": {"const": "access_index"}, "role": {"const": "mirror.access_index"}, "path": {"const": "mirrors/access-index/access-index.json"},
+            "sha256": {"$ref": "#/$defs/hash"}, "bytes": {"type": "integer", "minimum": 0}, "classification": {"const": "operational"}, "source_role": {"const": "access_index.index"}
+          }
+        }
+      ]
+    },
+    "source_members": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/source_member"},
+      "uniqueItems": true
+    },
+    "source_member": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resource_id", "locator_ordinal", "locator_identity", "surface", "locator_uri", "member_path", "sha256", "bytes", "authority", "access_mode", "status", "version_ref", "content_hash"],
+      "properties": {
+        "resource_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "locator_ordinal": {"type": "integer", "minimum": 0},
+        "locator_identity": {"$ref": "#/$defs/hash"},
+        "surface": {"const": "continuity_home"},
+        "locator_uri": {"$ref": "#/$defs/path"},
+        "member_path": {"$ref": "#/$defs/path"},
+        "sha256": {"$ref": "#/$defs/hash"},
+        "bytes": {"type": "integer", "minimum": 0},
+        "authority": {"enum": ["original", "authoritative_mirror", "reviewed_copy", "derived", "pointer"]},
+        "access_mode": {"const": "local"},
+        "status": {"const": "active"},
+        "version_ref": {"type": ["string", "null"], "maxLength": 500},
+        "content_hash": {"$ref": "#/$defs/hash"}
+      }
+    },
+    "evidence_set": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["m2", "m3"],
+      "properties": {
+        "m2": {"allOf": [{"$ref": "#/$defs/fixed"}, {"properties": {"role": {"const": "evidence.m2"}, "path": {"const": "evidence/m2/retained-m2.json"}, "classification": {"const": "restricted"}}}]},
+        "m3": {"allOf": [{"$ref": "#/$defs/fixed"}, {"properties": {"role": {"const": "evidence.m3"}, "path": {"const": "evidence/m3/retained-m3.json"}, "classification": {"const": "restricted"}}}]}
+      }
+    },
+    "lineages": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {"$ref": "#/$defs/lineage"},
+      "allOf": [
+        {"contains": {"properties": {"id": {"const": "git_lineage"}}, "required": ["id"]}},
+        {"contains": {"properties": {"id": {"const": "materialization"}}, "required": ["id"]}}
+      ]
+    },
+    "lineage": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["id", "role", "path", "sha256", "bytes", "classification", "registry_sha256", "registry_bytes"],
+          "properties": {"id": {"const": "git_lineage"}, "role": {"const": "evidence.git_lineage"}, "path": {"const": "evidence/git-lineage.json"}, "sha256": {"$ref": "#/$defs/hash"}, "bytes": {"type": "integer", "minimum": 0}, "classification": {"const": "restricted"}, "registry_sha256": {"$ref": "#/$defs/hash"}, "registry_bytes": {"type": "integer", "minimum": 0}}
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["id", "role", "path", "sha256", "bytes", "classification", "registry_sha256", "registry_bytes", "access_index_sha256", "access_index_bytes"],
+          "properties": {"id": {"const": "materialization"}, "role": {"const": "evidence.materialization"}, "path": {"const": "evidence/materialization.json"}, "sha256": {"$ref": "#/$defs/hash"}, "bytes": {"type": "integer", "minimum": 0}, "classification": {"const": "restricted"}, "registry_sha256": {"$ref": "#/$defs/hash"}, "registry_bytes": {"type": "integer", "minimum": 0}, "access_index_sha256": {"$ref": "#/$defs/hash"}, "access_index_bytes": {"type": "integer", "minimum": 0}}
+        }
+      ]
+    }
+  }
+}

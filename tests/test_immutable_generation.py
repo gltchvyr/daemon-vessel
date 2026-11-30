@@ -140,7 +140,7 @@ def build_immutable_home(root: Path) -> tuple[Path, ig.ResolvedView]:
             raw,
         )
     manifest = {
-        "schema": "gltch.immutable-generation-content-manifest/0.5.0",
+        "schema": "gltch.immutable-generation-content-manifest/0.5.1",
         "registry": registry_members,
         "access_index": access_members,
         "mirrors": [
@@ -175,15 +175,16 @@ def build_immutable_home(root: Path) -> tuple[Path, ig.ResolvedView]:
                 "access_index_bytes": access_members["index"]["bytes"],
             },
         ],
+        "source_members": [],
     }
     zero_raw = ig.jcs(manifest)
     attestation = {
-        "schema": "gltch.generation-zero-attestation/0.5.0",
+        "schema": "gltch.generation-zero-attestation/0.5.1",
         "layout": "legacy_fixed",
         "zero_manifest_path": "control/generation-zero-content-manifest.json",
         "zero_manifest_bytes": len(zero_raw),
         "zero_manifest_sha256": hashlib.sha256(zero_raw).hexdigest(),
-        **{key: copy.deepcopy(manifest[key]) for key in ("registry", "access_index", "mirrors", "retained_evidence", "lineage_evidence")},
+        **{key: copy.deepcopy(manifest[key]) for key in ("registry", "access_index", "mirrors", "source_members", "retained_evidence", "lineage_evidence")},
     }
     legacy_payload = {
         "schema": "gltch.active-generation/0.5.0",
@@ -226,7 +227,7 @@ def build_immutable_home(root: Path) -> tuple[Path, ig.ResolvedView]:
         "previous_pointer_sha256": legacy_hash,
     }
     pointer = {"payload": payload, "payload_sha256": ig.sha256_jcs(payload)}
-    catalog_raw, catalog = ig._packaged("immutable-generation-schema-catalog-v5.json")
+    catalog_raw, catalog = ig._packaged(ig.SCHEMA_CATALOG_FILENAME)
     marker_payload = {
         "schema": "gltch.immutable-migration-marker/0.5.0",
         "zero_manifest_path": "control/generation-zero-content-manifest.json",
@@ -346,7 +347,7 @@ class ImmutableGenerationPhaseATests(unittest.TestCase):
             )
             self.assertEqual(view.pointer_sha256, digests.pointer_sha256)
             self.assertEqual(view.marker_sha256, digests.marker_sha256)
-            wrong_catalog = copy.deepcopy(ig._packaged("immutable-generation-schema-catalog-v5.json")[1])
+            wrong_catalog = copy.deepcopy(ig._packaged(ig.SCHEMA_CATALOG_FILENAME)[1])
             wrong_catalog["network_retrieval"] = "allowed"
             self.refusal("catalog_identity", lambda: ig.verify_bundle(
                 manifest=manifest, receipt=receipt, envelope=envelope, pointer=pointer,
