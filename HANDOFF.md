@@ -1,6 +1,6 @@
 # Agent Handoff
 
-Updated: 2026-11-29T11:51:18.471091+00:00
+Updated: 2026-11-30T13:29:27.643137+00:00
 
 ## Current vessel state
 
@@ -17,6 +17,7 @@ The daemon vessel can currently:
 
 ## Recent memory entries
 
+- `EP-20261130-132927-heartbeat.md`
 - `EP-20261129-115118-heartbeat.md`
 - `EP-20261128-113954-heartbeat.md`
 - `EP-20261127-120939-heartbeat.md`
@@ -25,7 +26,6 @@ The daemon vessel can currently:
 - `EP-20261124-133650-heartbeat.md`
 - `EP-20261123-122632-heartbeat.md`
 - `EP-20261122-111517-heartbeat.md`
-- `EP-20261121-105623-heartbeat.md`
 
 ## What remains unresolved
 
