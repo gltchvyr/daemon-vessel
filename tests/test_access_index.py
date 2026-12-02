@@ -14,7 +14,7 @@ from daemon_vessel import access_index, cli, registry
 
 
 RESOURCE_SCHEMA = {"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://example.test/registry", "type": "object", "required": ["schema", "generated_at", "resources"], "properties": {"schema": {"const": "gltch.resource-registry/0.2.0"}, "generated_at": {"type": "string", "format": "date-time"}, "resources": {"type": "array", "items": {"type": "object", "required": ["id"]}}}}
-INDEX_SCHEMA = {"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://example.test/index", "type": "object", "required": ["schema", "generated_at", "entries"], "properties": {"schema": {"const": "gltch.access-index/0.2.0"}, "generated_at": {"type": "string", "format": "date-time"}, "entries": {"type": "array", "items": {"type": "object", "required": ["id", "kind", "title", "resource_ids"], "properties": {"id": {"type": "string"}, "kind": {"type": "string"}, "title": {"type": "string"}, "resource_ids": {"type": "array", "items": {"type": "string"}}, "links": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "string"}}}, "follow_if_thin": {"type": "array", "items": {"type": "object", "required": ["entry_id"], "properties": {"entry_id": {"type": "string"}}}}}}}}}
+INDEX_SCHEMA = {"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://example.test/index", "type": "object", "required": ["schema", "generated_at", "source_revision", "entries"], "properties": {"schema": {"const": "gltch.access-index/0.2.0"}, "generated_at": {"type": "string", "format": "date-time"}, "source_revision": {"type": "string"}, "entries": {"type": "array", "items": {"type": "object", "required": ["id", "kind", "title", "resource_ids"], "properties": {"id": {"type": "string"}, "kind": {"type": "string"}, "title": {"type": "string"}, "resource_ids": {"type": "array", "items": {"type": "string"}}, "links": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "string"}}}, "follow_if_thin": {"type": "array", "items": {"type": "object", "required": ["entry_id"], "properties": {"entry_id": {"type": "string"}}}}}}}}}
 
 
 def registry_payload() -> dict:
@@ -22,7 +22,8 @@ def registry_payload() -> dict:
 
 
 def index_payload() -> dict:
-    return {"schema": "gltch.access-index/0.2.0", "generated_at": "2026-01-01T00:00:00Z", "entries": [{"id": f"entry-{i}", "kind": "document", "title": f"Entry {i}", "resource_ids": ["resource:one"]} for i in range(12)]}
+    registry_raw = json.dumps(registry_payload()).encode("utf-8")
+    return {"schema": "gltch.access-index/0.2.0", "generated_at": "2026-01-01T00:00:00Z", "source_revision": f"registry-sha256:{hashlib.sha256(registry_raw).hexdigest()}", "entries": [{"id": f"entry-{i}", "kind": "document", "title": f"Entry {i}", "resource_ids": ["resource:one"]} for i in range(12)]}
 
 
 class AccessIndexTests(unittest.TestCase):
@@ -131,7 +132,7 @@ class AccessIndexTests(unittest.TestCase):
                     with self.subTest(valid=value):
                         payload = index_payload(); payload["generated_at"] = value
                         access_index.validate_snapshot(
-                            json.dumps(payload).encode(), json.dumps(INDEX_SCHEMA).encode(), registry_snapshot.value
+                            json.dumps(payload).encode(), json.dumps(INDEX_SCHEMA).encode(), registry_snapshot
                         )
                 for value in (
                     "2026-01-01T00:00:00-5:00",
@@ -150,7 +151,7 @@ class AccessIndexTests(unittest.TestCase):
                         payload = index_payload(); payload["generated_at"] = value
                         with self.assertRaises(access_index.AccessIndexSchemaError):
                             access_index.validate_snapshot(
-                                json.dumps(payload).encode(), json.dumps(INDEX_SCHEMA).encode(), registry_snapshot.value
+                                json.dumps(payload).encode(), json.dumps(INDEX_SCHEMA).encode(), registry_snapshot
                             )
         finally:
             importlib.reload(access_index)
@@ -198,7 +199,7 @@ class AccessIndexTests(unittest.TestCase):
         )
         payload = index_payload(); payload["generated_at"] = "2026-01-01T00:00:00+05:30"
         access_index.validate_snapshot(
-            json.dumps(payload).encode(), json.dumps(INDEX_SCHEMA).encode(), registry_snapshot.value
+            json.dumps(payload).encode(), json.dumps(INDEX_SCHEMA).encode(), registry_snapshot
         )
 
     def test_cli_never_leaks_sentinel_and_failure_rolls_back(self) -> None:

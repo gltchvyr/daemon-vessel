@@ -20,8 +20,6 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping
 
-from jsonschema import Draft202012Validator
-
 from . import access_index, crossing, immutable_generation as ig, registry
 
 
@@ -320,14 +318,6 @@ def construct_manifest(
             frozen[layout.registry["schema"]],
             expected_sha256=ig.sha256_bytes(frozen[layout.registry["resources"]]),
         )
-        try:
-            access_value = json.loads(frozen[layout.access_index["index"]].decode("utf-8"))
-            access_schema = json.loads(frozen[layout.access_index["schema"]].decode("utf-8"))
-            Draft202012Validator.check_schema(access_schema)
-            if list(Draft202012Validator(access_schema).iter_errors(access_value)):
-                raise _refuse("member_identity")
-        except (UnicodeError, json.JSONDecodeError) as exc:
-            raise _refuse("member_identity") from exc
         access_sha256 = ig.sha256_bytes(frozen[layout.access_index["index"]])
         if (
             registry_snapshot.raw != _registry_snapshot.raw
@@ -342,6 +332,15 @@ def construct_manifest(
             != f"{ig.sha256_bytes(frozen[layout.access_index['receipt']])}\n".encode("ascii")
         ):
             raise _refuse("member_identity")
+        try:
+            access_index.validate_snapshot(
+                frozen[layout.access_index["index"]],
+                frozen[layout.access_index["schema"]],
+                registry_snapshot,
+                expected_sha256=access_sha256,
+            )
+        except access_index.AccessIndexError as exc:
+            raise _refuse("member_identity") from exc
     if prepared_sources is None:
         sources = ig.prepare_source_members(registry_snapshot, {})
     else:
@@ -472,7 +471,7 @@ def _validate_domain_members(members: Mapping[str, bytes]) -> registry.Validated
         raise _refuse("member_identity")
     if index_receipt.get("index_sha256") != index_sha or index_receipt.get("schema_sha256") != index_schema_sha:
         raise _refuse("member_identity")
-    access_index.validate_snapshot(index_raw, index_schema, snapshot.value, expected_sha256=index_sha)
+    access_index.validate_snapshot(index_raw, index_schema, snapshot, expected_sha256=index_sha)
     return snapshot
 
 
@@ -1216,7 +1215,7 @@ def _validate_generation_directory(candidate: GenerationCandidate, root: pathlib
     )
     access_index._validate_installed_snapshot_at(
         root,
-        registry_snapshot.value,
+        registry_snapshot,
         expected={key: manifest["access_index"][key]["sha256"] for key in ig.GenerationLayout(root).access_index},
         generation_id=candidate.generation_id,
     )

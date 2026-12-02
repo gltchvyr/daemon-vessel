@@ -13,6 +13,7 @@ from tests.test_immutable_generation_phase_b import build_legacy_home, members_a
 
 
 FIXTURES = pathlib.Path(__file__).with_name("fixtures") / "v5r2r1"
+PAIR_FIXTURES = pathlib.Path(__file__).with_name("fixtures") / "registry-index-pairs"
 CANDIDATE_ID = "6665175ba8c5da467bd1e17943658db8238d1243522498f2204e96182e15cbf2"
 ZERO_MANIFEST_ID = "26581f218ad25602c9af3637b1afa2d61d9e1129d429759fb86a62a17aacb892"
 ZERO_ATTESTATION_ID = "2ebbb2b5b6f18427f0d4ee6737297bf942d3ca2c5e400de416a76dd4bd135d2c"
@@ -28,9 +29,71 @@ def fixture_members(kind: str) -> dict[str, bytes]:
     return {path: (root / path).read_bytes() for path in ig.fixed_member_paths()}
 
 
+def _pair_fixture(name: str) -> bytes:
+    raw = (PAIR_FIXTURES / name).read_bytes()
+    return raw.rstrip(b"\n") if name.startswith("candidate-") else raw
+
+
+def rebind_fixed_pair(
+    fixed: dict[str, bytes], registry_raw: bytes, index_raw: bytes,
+) -> dict[str, bytes]:
+    """Return fixed members with all Registry/Index evidence rebound."""
+
+    rebound = dict(fixed)
+    registry_sha = ig.sha256_bytes(registry_raw)
+    index_sha = ig.sha256_bytes(index_raw)
+    rebound["registry/resources.json"] = registry_raw
+    rebound["mirrors/registry/resources.json"] = registry_raw
+    rebound["registry/resources.sha256"] = f"{registry_sha}\n".encode("ascii")
+    registry_receipt = json.loads(rebound["registry/install-receipt.json"])
+    registry_receipt["registry_sha256"] = registry_sha
+    registry_receipt["schema_sha256"] = ig.sha256_bytes(rebound["contracts/resource-registry.schema.json"])
+    registry_receipt["schema_id"] = json.loads(rebound["contracts/resource-registry.schema.json"])["$id"]
+    rebound["registry/install-receipt.json"] = ig.jcs(registry_receipt)
+    rebound["index/access-index.json"] = index_raw
+    rebound["mirrors/access-index/access-index.json"] = index_raw
+    rebound["index/access-index.sha256"] = f"{index_sha}\n".encode("ascii")
+    index_receipt = json.loads(rebound["index/install-receipt.json"])
+    index_receipt["index_sha256"] = index_sha
+    index_receipt["schema_sha256"] = ig.sha256_bytes(rebound["contracts/access-index.schema.json"])
+    index_receipt["schema_id"] = json.loads(rebound["contracts/access-index.schema.json"])["$id"]
+    receipt_raw = ig.jcs(index_receipt)
+    rebound["index/install-receipt.json"] = receipt_raw
+    rebound["index/install-receipt.sha256"] = f"{ig.sha256_bytes(receipt_raw)}\n".encode("ascii")
+    return rebound
+
+
+def rebind_home_index(home: pathlib.Path, registry_sha: str) -> None:
+    layout = ig.GenerationLayout(home)
+    index_path = home / layout.access_index["index"]
+    value = json.loads(index_path.read_bytes())
+    value["source_revision"] = f"registry-sha256:{registry_sha}"
+    index_raw = json.dumps(value).encode("utf-8")
+    index_path.write_bytes(index_raw)
+    (home / layout.mirrors["access_index"]).write_bytes(index_raw)
+    (home / layout.access_index["digest"]).write_bytes(
+        f"{ig.sha256_bytes(index_raw)}\n".encode("ascii")
+    )
+    receipt_path = home / layout.access_index["receipt"]
+    receipt = json.loads(receipt_path.read_bytes())
+    receipt["index_sha256"] = ig.sha256_bytes(index_raw)
+    receipt_raw = (json.dumps(receipt, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    receipt_path.write_bytes(receipt_raw)
+    (home / layout.access_index["receipt_digest"]).write_bytes(
+        f"{ig.sha256_bytes(receipt_raw)}\n".encode("ascii")
+    )
+
+
 def candidate_objects():
     root = FIXTURES / "candidate" / "members"
-    fixed = fixture_members("candidate")
+    historical = fixture_members("candidate")
+    historical["contracts/resource-registry.schema.json"] = (PAIR_FIXTURES.parent / "resource-registry.schema.json").read_bytes()
+    historical["contracts/access-index.schema.json"] = (PAIR_FIXTURES.parent / "access-index.schema.json").read_bytes()
+    fixed = rebind_fixed_pair(
+        historical,
+        _pair_fixture("candidate-registry.json"),
+        _pair_fixture("candidate-index.json"),
+    )
     snapshot = registry.validate_snapshot(
         fixed["registry/resources.json"],
         fixed["contracts/resource-registry.schema.json"],
@@ -114,17 +177,63 @@ class ImmutableGenerationV5R2R1Tests(unittest.TestCase):
 
     def test_exact_generic_candidate_construction(self):
         fixed, snapshot, prepared, manifest, identities = candidate_objects()
-        expected = fixture_json("candidate", "manifest.json")
-        self.assertEqual(expected, manifest)
+        historical_manifest = (FIXTURES / "candidate" / "manifest.json").read_bytes()
+        historical_receipt = (FIXTURES / "candidate" / "generation-receipt.json").read_bytes()
+        historical_envelope = (FIXTURES / "candidate" / "generation-envelope.json").read_bytes()
+        self.assertEqual("a40eeb850e55cc0ac0c1b7250f68cb7dbea18d3c7726f06abddfc114c420e284", ig.sha256_bytes(historical_manifest))
+        self.assertEqual("2f45bd9736f4dd5ca92dac348e8fa1122de6b91d03c6a558c2a9718e7df37dd4", ig.sha256_bytes(historical_receipt))
+        self.assertEqual(CANDIDATE_ID, ig.sha256_bytes(historical_envelope))
         self.assertEqual(
             "fe92bf1e842fe2a8b5053b8f09f517ce435b64c7eb1c987a62234016fc0e6e01",
             prepared.descriptors[0]["locator_identity"],
         )
-        self.assertEqual("a40eeb850e55cc0ac0c1b7250f68cb7dbea18d3c7726f06abddfc114c420e284", ig.sha256_bytes(identities.manifest_raw))
-        self.assertEqual("2f45bd9736f4dd5ca92dac348e8fa1122de6b91d03c6a558c2a9718e7df37dd4", ig.sha256_bytes(identities.receipt_raw))
-        self.assertEqual(CANDIDATE_ID, identities.generation_id)
-        self.assertEqual((FIXTURES / "candidate" / "generation-receipt.json").read_bytes(), identities.receipt_raw)
-        self.assertEqual((FIXTURES / "candidate" / "generation-envelope.json").read_bytes(), identities.envelope_raw)
+        frozen_root = FIXTURES / "rebound-exact"
+        frozen = {
+            "manifest": {
+                "filename": "manifest.json",
+                "bytes": 4328,
+                "sha256": "301f594002be0a857a910a58ff88ea393e049b3ddcc6e59cc0f273a92c2b46fc",
+            },
+            "receipt": {
+                "filename": "generation-receipt.json",
+                "bytes": 309,
+                "sha256": "330115e28c9ed8a1699fa8736ee04bf84a94d300b7af96ee2189baa9d20553ed",
+            },
+            "envelope": {
+                "filename": "generation-envelope.json",
+                "bytes": 242,
+                "sha256": "8d6fc2dafdb241d08d1dfb3856811f1b165545cc1b4344f9b931573e5af66f16",
+            },
+        }
+        expected_generation_id = "8d6fc2dafdb241d08d1dfb3856811f1b165545cc1b4344f9b931573e5af66f16"
+        derivation = json.loads((frozen_root / "derivation-receipt.json").read_bytes())
+        expected_raw = {}
+        for name, expectation in frozen.items():
+            fixture_raw = (frozen_root / expectation["filename"]).read_bytes()
+            transport = derivation["fixture_transport"]["files"][expectation["filename"]]
+            self.assertEqual(transport["bytes"], len(fixture_raw))
+            self.assertEqual(transport["sha256"], ig.sha256_bytes(fixture_raw))
+            self.assertTrue(fixture_raw.endswith(b"\n"))
+            canonical_raw = fixture_raw[:-1]
+            self.assertEqual(expectation["bytes"], len(canonical_raw))
+            self.assertEqual(expectation["sha256"], ig.sha256_bytes(canonical_raw))
+            self.assertEqual(expectation["bytes"], derivation["outputs"][name]["bytes"])
+            self.assertEqual(expectation["sha256"], derivation["outputs"][name]["sha256"])
+            expected_raw[name] = canonical_raw
+        self.assertEqual(expected_generation_id, derivation["generation_id"])
+        self.assertEqual(expected_raw["manifest"], identities.manifest_raw)
+        self.assertEqual(expected_raw["manifest"], ig.jcs(manifest))
+        self.assertEqual(expected_raw["receipt"], identities.receipt_raw)
+        self.assertEqual(expected_raw["envelope"], identities.envelope_raw)
+        self.assertEqual(expected_generation_id, identities.generation_id)
+        repeated = mut.construct_generation_identity_objects(
+            manifest, fixture_json("candidate", "fixture-index.json")["previous_pointer_sha256"]
+        )
+        self.assertEqual(expected_raw["manifest"], repeated.manifest_raw)
+        self.assertEqual(expected_raw["receipt"], repeated.receipt_raw)
+        self.assertEqual(expected_raw["envelope"], repeated.envelope_raw)
+        self.assertEqual(expected_generation_id, repeated.generation_id)
+        self.assertEqual(identities, repeated)
         self.assertEqual(set(ig.fixed_member_paths()) | {SOURCE_PATH}, set(fixed) | set(prepared.members))
         self.assertEqual(snapshot.sha256, prepared.registry_sha256)
 
@@ -233,7 +342,7 @@ class ImmutableGenerationV5R2R1Tests(unittest.TestCase):
         altered_fixed["mirrors/registry/resources.json"] = altered_raw
         altered_fixed["registry/resources.sha256"] = (altered_snapshot.sha256 + "\n").encode("ascii")
         self.refusal(
-            "source_bijection",
+            "member_identity",
             lambda: mut.construct_manifest_from_validated_snapshots(
                 altered_fixed,
                 altered_snapshot,
@@ -243,7 +352,10 @@ class ImmutableGenerationV5R2R1Tests(unittest.TestCase):
 
     def test_same_generation_h3_binding_and_no_cross_generation_fallback(self):
         _, snapshot, prepared, _, _ = candidate_objects()
-        resource_value = snapshot.value["resources"][0]
+        resource_value = next(
+            resource for resource in snapshot.value["resources"]
+            if resource["id"] == prepared.descriptors[0]["resource_id"]
+        )
         descriptors = {prepared.descriptors[0]["resource_id"]: prepared.descriptors[0]}
         choices = h3._resource_locators(resource_value, descriptors)
         self.assertEqual(1, len(choices))
@@ -283,7 +395,12 @@ class ImmutableGenerationV5R2R1Tests(unittest.TestCase):
         _, snapshot, prepared, manifest, identities = candidate_objects()
         registry_value = json.loads(snapshot.raw)
         changed_raw = b"changed source bytes"
-        local = registry_value["resources"][0]["locators"][1]
+        source_descriptor = prepared.descriptors[0]
+        resource_value = next(
+            resource for resource in registry_value["resources"]
+            if resource["id"] == source_descriptor["resource_id"]
+        )
+        local = resource_value["locators"][source_descriptor["locator_ordinal"]]
         local["content_hash"] = hashlib.sha256(changed_raw).hexdigest()
         changed_snapshot = registry.validate_snapshot(ig.jcs(registry_value), snapshot.schema_raw)
         changed_prepared = ig.prepare_source_members(changed_snapshot, {SOURCE_PATH: changed_raw})
@@ -316,6 +433,7 @@ class ImmutableGenerationV5R2R1Tests(unittest.TestCase):
             receipt["registry_sha256"] = registry_hash
             receipt_path.write_bytes(ig.jcs(receipt))
             (home / layout.mirrors["registry"]).write_bytes(registry_raw)
+            rebind_home_index(home, registry_hash)
 
             fixed = members_at(home)
             snapshot = registry.validate_snapshot(

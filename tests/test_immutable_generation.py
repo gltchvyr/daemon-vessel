@@ -26,10 +26,11 @@ INDEX_SCHEMA = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$id": "https://example.test/index",
     "type": "object",
-    "required": ["schema", "generated_at", "entries"],
+    "required": ["schema", "generated_at", "source_revision", "entries"],
     "properties": {
         "schema": {"const": "gltch.access-index/0.2.0"},
         "generated_at": {"type": "string", "format": "date-time"},
+        "source_revision": {"type": "string"},
         "entries": {
             "type": "array",
             "items": {
@@ -56,9 +57,11 @@ def _registry_payload():
 
 
 def _index_payload():
+    registry_raw = json.dumps(_registry_payload()).encode("utf-8")
     return {
         "schema": "gltch.access-index/0.2.0",
         "generated_at": "2026-01-01T00:00:00Z",
+        "source_revision": f"registry-sha256:{hashlib.sha256(registry_raw).hexdigest()}",
         "entries": [
             {"id": f"entry-{number}", "kind": "document", "title": f"Entry {number}", "resource_ids": ["resource:one"]}
             for number in range(12)

@@ -1530,7 +1530,7 @@ def _verify_generation(layout: GenerationLayout, pointer: Mapping[str, Any], poi
         _verify_generation(layout, predecessor_pointer, predecessor_raw, history, schemas, visited)
     from . import access_index, registry
     registry_snapshot = registry._validate_installed_snapshot_at(directory, expected={key: manifest["registry"][key]["sha256"] for key in layout.registry}, generation_id=generation_id)
-    access_snapshot = access_index._validate_installed_snapshot_at(directory, registry_snapshot.value, expected={key: manifest["access_index"][key]["sha256"] for key in layout.access_index}, generation_id=generation_id)
+    access_snapshot = access_index._validate_installed_snapshot_at(directory, registry_snapshot, expected={key: manifest["access_index"][key]["sha256"] for key in layout.access_index}, generation_id=generation_id)
     if registry_snapshot.raw != contents["registry.resources"] or access_snapshot.raw != contents["access_index.index"]:
         raise ImmutableGenerationRefusal("member_identity")
     prepared_sources = verify_source_bijection(
@@ -1590,7 +1590,7 @@ def _resolve_generation_view(root: pathlib.Path) -> ResolvedView:
             raise ImmutableGenerationRefusal("pointer_identity")
         from . import access_index, registry
         registry_snapshot = registry._validate_installed_snapshot_at(root, generation_id=None)
-        access_snapshot = access_index._validate_installed_snapshot_at(root, registry_snapshot.value, generation_id=None)
+        access_snapshot = access_index._validate_installed_snapshot_at(root, registry_snapshot, generation_id=None)
         if rollback["payload"]["layout"] == "immutable":
             _verify_generation(layout, rollback, rollback_raw, history, schemas, set())
         return ResolvedView(

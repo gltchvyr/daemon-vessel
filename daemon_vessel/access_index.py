@@ -42,11 +42,21 @@ class UnknownEntryIdError(AccessIndexError):
     pass
 
 
+class AccessIndexRegistryBindingError(AccessIndexError):
+    """The Access Index does not name the exact validated Registry bytes."""
+
+
 MODULE_DIR = pathlib.Path(__file__).resolve().parent
 REPOSITORY_ROOT = MODULE_DIR.parent
 FORMAT_CHECKER = FormatChecker()
 RFC3339_FALLBACK = re.compile(
     r"^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$"
+)
+REGISTRY_SOURCE_REVISION = re.compile(r"^registry-sha256:([0-9a-f]{64})$")
+LEGACY_REGISTRY_SOURCE_REVISION = re.compile(
+    r"^M3 bounded candidate; registry digest ([0-9a-f]{64}); "
+    r"exact source payloads verified; unresolved authority tension and "
+    r"Map Landmarks locator/blob mismatch preserved\.$"
 )
 
 
@@ -167,9 +177,39 @@ def _validate_schema(index: object, schema: object) -> None:
         raise _validation_error(errors[0])
 
 
-def _validate_semantics(index: object, installed_registry: dict) -> None:
+def _validated_registry_snapshot(registry_snapshot: object) -> registry.ValidatedSnapshot:
+    """Revalidate and bind a caller snapshot to its exact Registry bytes."""
+
+    if not isinstance(registry_snapshot, registry.ValidatedSnapshot):
+        raise AccessIndexRegistryBindingError("refused: invalid Registry snapshot binding")
+    try:
+        return registry.validate_snapshot(
+            registry_snapshot.raw,
+            registry_snapshot.schema_raw,
+            expected_sha256=_sha256(registry_snapshot.raw),
+        )
+    except registry.RegistryError as exc:
+        raise AccessIndexRegistryBindingError("refused: invalid Registry snapshot binding") from exc
+
+
+def _source_registry_sha256(index: object) -> str:
+    if not isinstance(index, dict):
+        raise AccessIndexRegistryBindingError("refused: invalid Registry digest binding")
+    source_revision = index.get("source_revision")
+    if not isinstance(source_revision, str):
+        raise AccessIndexRegistryBindingError("refused: invalid Registry digest binding")
+    for grammar in (REGISTRY_SOURCE_REVISION, LEGACY_REGISTRY_SOURCE_REVISION):
+        match = grammar.fullmatch(source_revision)
+        if match is not None:
+            return match.group(1)
+    raise AccessIndexRegistryBindingError("refused: invalid Registry digest binding")
+
+
+def _validate_semantics(index: object, installed_registry: Mapping, registry_sha256: str) -> None:
     if not isinstance(index, dict) or not isinstance(index.get("entries"), list):
         raise AccessIndexSchemaError("refused: access index root must be an object")
+    if _source_registry_sha256(index) != registry_sha256:
+        raise AccessIndexRegistryBindingError("refused: Registry digest binding mismatch")
     entries = index["entries"]
     if not 12 <= len(entries) <= 20:
         raise AccessIndexSchemaError("refused: access index must contain 12 through 20 entries")
@@ -200,7 +240,7 @@ def _validate_semantics(index: object, installed_registry: dict) -> None:
 
 
 def validate_snapshot(index_bytes: bytes, schema_bytes: bytes, registry_snapshot: object, *, expected_sha256: str | None = None) -> ValidatedSnapshot:
-    """Validate captured Access Index bytes against a captured Registry value.
+    """Validate captured Access Index bytes against exact validated Registry bytes.
 
     This additive API deliberately never reads an installation, so callers can
     prove that planning consumed the exact snapshot covered by their receipts.
@@ -208,12 +248,11 @@ def validate_snapshot(index_bytes: bytes, schema_bytes: bytes, registry_snapshot
     actual = _sha256(index_bytes)
     if expected_sha256 is not None and actual != expected_sha256:
         raise AccessIndexDigestMismatchError("refused: access index snapshot digest mismatch")
+    validated_registry = _validated_registry_snapshot(registry_snapshot)
     value = _decode_json(index_bytes, "access index snapshot")
     schema = _decode_json(schema_bytes, "access index schema snapshot")
     _validate_schema(value, schema)
-    if not hasattr(registry_snapshot, "get"):
-        raise AccessIndexSchemaError("refused: invalid Registry snapshot")
-    _validate_semantics(value, registry_snapshot)
+    _validate_semantics(value, validated_registry.value, validated_registry.sha256)
     return ValidatedSnapshot(index_bytes, schema_bytes, _freeze(value), actual, _sha256(schema_bytes))
 
 
@@ -296,12 +335,26 @@ def _validated_snapshot_from_view(registry_snapshot: object, view: object) -> Va
         or pathlib.Path(registry_root) != pathlib.Path(view.registry_root)
     ):
         raise AccessIndexError("refused: Registry and Access Index views differ")
-    if getattr(view, "access_snapshot", None) is not None:
-        return view.access_snapshot
-    value = getattr(registry_snapshot, "value", registry_snapshot)
+    cached = getattr(view, "access_snapshot", None)
+    if cached is not None:
+        rebound = validate_snapshot(
+            cached.raw,
+            cached.schema_raw,
+            registry_snapshot,
+            expected_sha256=cached.sha256,
+        )
+        return ValidatedSnapshot(
+            rebound.raw,
+            rebound.schema_raw,
+            rebound.value,
+            rebound.sha256,
+            rebound.schema_sha256,
+            getattr(view, "generation_id", None),
+            pathlib.Path(view.access_root),
+        )
     return _validate_installed_snapshot_at(
         view.access_root,
-        value,
+        registry_snapshot,
         generation_id=getattr(view, "generation_id", None),
     )
 
@@ -377,10 +430,10 @@ def _install_under_lock(*, paths: AccessIndexPaths, source: pathlib.Path, schema
     index = _decode_json(source_bytes, "source access index"); schema = _decode_json(schema_bytes, "source schema")
     _validate_schema(index, schema)
     try:
-        _, installed_registry = registry.validate(home=paths.home)
+        installed_registry = registry.validate_installed_snapshot(home=paths.home)
     except registry.RegistryError as exc:
         raise AccessIndexError("refused: installed Resource Registry is missing or invalid") from exc
-    _validate_semantics(index, installed_registry)
+    _validate_semantics(index, installed_registry.value, installed_registry.sha256)
     existing = any(path.exists() for path in (paths.schema, paths.index, paths.digest, paths.receipt))
     if existing and not replace: raise AccessIndexError("refused: access index already installed; pass --replace to preserve a backup and replace it")
     if existing: _backup(paths)

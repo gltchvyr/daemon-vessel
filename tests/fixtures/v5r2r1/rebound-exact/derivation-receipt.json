@@ -1,0 +1,107 @@
+{
+  "fixture_inputs": {
+    "contracts/access-index.schema.json": {
+      "bytes": 4548,
+      "sha256": "e5c15161d4c9e882f67c653ebfc3dd27e3ff4bc23ef439679eaff6e4f7b65cd1"
+    },
+    "contracts/resource-registry.schema.json": {
+      "bytes": 3756,
+      "sha256": "d2cbb3f1b5244d1ad91b5fd2256b25bb5e75c61a71eb939bba2bd577a96d1e91"
+    },
+    "evidence/git-lineage.json": {
+      "bytes": 652,
+      "sha256": "519f40744447782be04eb5ec35a5e05dfbf1fc1a007afdf306008f3813944427"
+    },
+    "evidence/m2/retained-m2.json": {
+      "bytes": 70,
+      "sha256": "c2a4e4cb429667613bfea851cf283d7341cb222d6f013402b7a6b0f0fe816d66"
+    },
+    "evidence/m3/retained-m3.json": {
+      "bytes": 70,
+      "sha256": "cde80f920507445ac010533377b9efd92b5fb2114824776700fc70cb9ba49085"
+    },
+    "evidence/materialization.json": {
+      "bytes": 745,
+      "sha256": "3e3ead1e7ef898245083d19e935cf9731c0fdbc4b1a7e979f2e8c96ed4f01be9"
+    },
+    "index/access-index.json": {
+      "bytes": 10803,
+      "sha256": "dbc1249553c07935c51560057b42b211474c0ea7625ee2c4ddfa0bcfbee1887d"
+    },
+    "index/access-index.sha256": {
+      "bytes": 65,
+      "sha256": "b1e1b9c24d7fe6b01c9e520e043579856c1972af6ee2b21f6b3aac2134a64509"
+    },
+    "index/install-receipt.json": {
+      "bytes": 448,
+      "sha256": "0ff7e95b8bfa2cd18e6194da0eadf0bafeb419c0be940c7d702b4878f9ce3a09"
+    },
+    "index/install-receipt.sha256": {
+      "bytes": 65,
+      "sha256": "9dfe1b09ea8a3c0abe44bcefbbb6138bfadef69b6642fa9bfa33f495d72ac9ab"
+    },
+    "mirrors/access-index/access-index.json": {
+      "bytes": 10803,
+      "sha256": "dbc1249553c07935c51560057b42b211474c0ea7625ee2c4ddfa0bcfbee1887d"
+    },
+    "mirrors/registry/resources.json": {
+      "bytes": 10689,
+      "sha256": "bf3893a2c510f8dae73cd538949329e252ee03dfa3ff749296bf7982c30d1430"
+    },
+    "registry/install-receipt.json": {
+      "bytes": 373,
+      "sha256": "1234e6ef73caa13a3598b2e5de8d1402e45fa9dbea0ea5ba11809ce7133cd1b4"
+    },
+    "registry/resources.json": {
+      "bytes": 10689,
+      "sha256": "bf3893a2c510f8dae73cd538949329e252ee03dfa3ff749296bf7982c30d1430"
+    },
+    "registry/resources.sha256": {
+      "bytes": 65,
+      "sha256": "1263cd931001ddb3f775eb75d3967a5f453fc9353eba4e390c80dc227116239c"
+    },
+    "sources/h3/mount-manifest/a5d704be52c853432578053419318d56bce16242/mount-manifest.md": {
+      "bytes": 2988,
+      "sha256": "90bdbda1f7dbc92b9e906429e9cd491ec14ca131cb0e99b047cac28895a4e927"
+    }
+  },
+  "fixture_transport": {
+    "rule": "Each committed JSON fixture is the exact canonical payload followed by one LF repository text terminator; the terminator is excluded from the governed payload length and SHA-256.",
+    "files": {
+      "generation-envelope.json": {
+        "bytes": 243,
+        "sha256": "8018d07c5cba2e37eaec5c1955d034542167419a439dbe4999596a28bae296bc"
+      },
+      "generation-receipt.json": {
+        "bytes": 310,
+        "sha256": "23b913a4627c4e563fa54030a274c295e985c1cd5f9f6bc5093795492f077db7"
+      },
+      "manifest.json": {
+        "bytes": 4329,
+        "sha256": "22e72b0392f327c4a57be2151c031362e9b64ea220cc131cb3c4baf5e26f442b"
+      }
+    }
+  },
+  "generation_id": "8d6fc2dafdb241d08d1dfb3856811f1b165545cc1b4344f9b931573e5af66f16",
+  "method": "Independent standard-library reconstruction from fixed fixture bytes using SHA-256 descriptors, the Registry locator identity equation, canonical JSON with sorted keys and compact separators, and the governed acyclic manifest-to-receipt-to-envelope equations. No daemon_vessel module or production constructor was imported.",
+  "outputs": {
+    "envelope": {
+      "bytes": 242,
+      "path": "rebound-exact/generation-envelope.json",
+      "sha256": "8d6fc2dafdb241d08d1dfb3856811f1b165545cc1b4344f9b931573e5af66f16"
+    },
+    "manifest": {
+      "bytes": 4328,
+      "path": "rebound-exact/manifest.json",
+      "sha256": "301f594002be0a857a910a58ff88ea393e049b3ddcc6e59cc0f273a92c2b46fc"
+    },
+    "receipt": {
+      "bytes": 309,
+      "path": "rebound-exact/generation-receipt.json",
+      "sha256": "330115e28c9ed8a1699fa8736ee04bf84a94d300b7af96ee2189baa9d20553ed"
+    }
+  },
+  "previous_pointer_sha256": "6b91be33791c41844ec93bcb7dc62b6040e9d2300d6d3b15e6b70a6f4fa7ea71",
+  "schema": "gltch.rebound-exact-construction-derivation/1.0.0",
+  "source_locator_identity": "fe92bf1e842fe2a8b5053b8f09f517ce435b64c7eb1c987a62234016fc0e6e01"
+}

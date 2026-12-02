@@ -63,7 +63,7 @@ class H3Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             home = self.home(Path(temp))
             registry_snapshot = registry.validate_installed_snapshot(home=home)
-            index_snapshot = access_index.validate_installed_snapshot(registry_snapshot.value, home=home)
+            index_snapshot = access_index.validate_installed_snapshot(registry_snapshot, home=home)
             self.assertEqual(hashlib.sha256(registry_snapshot.raw).hexdigest(), registry_snapshot.sha256)
             self.assertEqual(hashlib.sha256(index_snapshot.raw).hexdigest(), index_snapshot.sha256)
             with self.assertRaises(TypeError):
@@ -77,7 +77,7 @@ class H3Tests(unittest.TestCase):
             with self.assertRaises(registry.RegistryError): registry.validate_installed_snapshot(home=home)
         with self.subTest(boundary="access_index"), tempfile.TemporaryDirectory() as temp:
             home=self.home(Path(temp)); registry_snapshot=registry.validate_installed_snapshot(home=home); access_index.resolve_home(home).receipt_digest.write_bytes(b"0"*64+b"\n")
-            with self.assertRaises(access_index.AccessIndexError): access_index.validate_installed_snapshot(registry_snapshot.value, home=home)
+            with self.assertRaises(access_index.AccessIndexError): access_index.validate_installed_snapshot(registry_snapshot, home=home)
 
     def test_public_installed_snapshot_constituent_tamper_matrix(self) -> None:
         for boundary, cases in (("registry",("data","schema","digest","receipt","linkage")),("access_index",("data","schema","digest","receipt","linkage"))):
@@ -101,7 +101,7 @@ class H3Tests(unittest.TestCase):
                         elif case == "receipt": paths.receipt.write_bytes(b"{}\n")
                         else:
                             value=json.loads(paths.receipt.read_text(encoding="utf-8")); value["index_sha256"]="0"*64; raw=(json.dumps(value,sort_keys=True,indent=2)+"\n").encode(); paths.receipt.write_bytes(raw); paths.receipt_digest.write_bytes(hashlib.sha256(raw).hexdigest().encode()+b"\n")
-                        with self.assertRaises(access_index.AccessIndexError): access_index.validate_installed_snapshot(registry_snapshot.value, home=home)
+                        with self.assertRaises(access_index.AccessIndexError): access_index.validate_installed_snapshot(registry_snapshot, home=home)
 
     def test_grounded_nodes_still_follow_relevant_typed_edges(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -154,7 +154,8 @@ class H3Tests(unittest.TestCase):
         (home / "source.txt").write_bytes(content.read_bytes())
         entries=[entry("entry:one", ["resource:one"])]
         entries += [entry(f"entry:unused-{number}", ["resource:one"]) for number in range(11)]
-        ip=root / "index.json"; ins=root / "index.schema.json"; dump(ip,{"schema":"gltch.access-index/0.2.0","generated_at":"2026-11-22T00:00:00Z","entries":entries}); dump(ins,INDEX_SCHEMA)
+        registry_sha = hashlib.sha256(rp.read_bytes()).hexdigest()
+        ip=root / "index.json"; ins=root / "index.schema.json"; dump(ip,{"schema":"gltch.access-index/0.2.0","generated_at":"2026-11-22T00:00:00Z","source_revision":f"registry-sha256:{registry_sha}","entries":entries}); dump(ins,INDEX_SCHEMA)
         access_index.install(source=ip,schema_source=ins,expected_sha256=hashlib.sha256(ip.read_bytes()).hexdigest(),home=home)
         return home
 
@@ -348,7 +349,8 @@ class H3Tests(unittest.TestCase):
             root=Path(temp); home=self.home(root); entries=[]
             for number in range(6): entries.append(entry(f"entry:{number}",["resource:one"],links={"relates_to":[f"entry:{number + 1}"]} if number < 5 else {}))
             entries += [entry(f"entry:unused-chain-{number}",["resource:one"]) for number in range(6)]
-            index_source=root/"chain-index.json"; index_schema=root/"chain-index.schema.json"; dump(index_source,{"schema":"gltch.access-index/0.2.0","generated_at":"2026-11-22T00:00:00Z","entries":entries}); dump(index_schema,INDEX_SCHEMA)
+            registry_sha = hashlib.sha256(registry.resolve_home(home).registry.read_bytes()).hexdigest()
+            index_source=root/"chain-index.json"; index_schema=root/"chain-index.schema.json"; dump(index_source,{"schema":"gltch.access-index/0.2.0","generated_at":"2026-11-22T00:00:00Z","source_revision":f"registry-sha256:{registry_sha}","entries":entries}); dump(index_schema,INDEX_SCHEMA)
             access_index.install(source=index_source,schema_source=index_schema,expected_sha256=hashlib.sha256(index_source.read_bytes()).hexdigest(),home=home,replace=True)
             rq=request(); rq["seed_ids"]=["entry:0"]; source=root/"request.json"; packet=h3.build(source,dump(source,rq),home); self.assertEqual("partial",packet["status"]); self.assertEqual(4,packet["budgets"]["used_hops"])
             path=next((home/"context"/"packets").glob("*/*/*.json")); value=json.loads(path.read_text(encoding="utf-8")); value["unresolved"]=[row for row in value["unresolved"] if row["code"] != "budget_exhausted"]; value["omissions"]=[row for row in value["omissions"] if row["reason"] != "hop ceiling reached before relevant edge traversal"]; value["status"]="grounded"; value["sha256"]=h3._digest({key:item for key,item in value.items() if key!="sha256"}); path.write_bytes(h3._canonical(value))

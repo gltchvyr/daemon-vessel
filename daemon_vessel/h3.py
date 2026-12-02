@@ -670,6 +670,10 @@ def build(source: str | pathlib.Path, expected: str, home: str | pathlib.Path) -
     raw, request = _read_snapshot(source,expected,REQUEST,"request")
     if request["budgets"]["max_hops"] > MAX_HOPS or request["budgets"]["max_resources"] > MAX_RESOURCES: raise H3Error("refused: H3 budget exceeds hard limit",code="budget_refused")
     root = _home(home)
+    # Refuse an invalid Registry/Index pair before the serialization lock can
+    # create even an empty H3 artifact directory. The pair is validated again
+    # under the shared lock below so this preflight cannot authorize a race.
+    _installed_view(root)
     with crossing.serialization_lock(root / "context" / ".h3.lock"):
         index, resources, index_sha, registry_sha, source_root, source_descriptors = _installed_view(root); request_path = _date_path(root,"requests",request["created_at"],request["request_id"])
         for previous_path in _artifacts(root, "requests"):

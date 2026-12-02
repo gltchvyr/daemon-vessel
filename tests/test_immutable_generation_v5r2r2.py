@@ -10,7 +10,7 @@ import unittest
 from daemon_vessel import h3, immutable_generation as ig, registry
 from daemon_vessel import immutable_generation_mutation as mut
 from tests.test_immutable_generation_phase_b import build_legacy_home, members_at
-from tests.test_immutable_generation_v5r2r1 import locator, resource, snapshot_for
+from tests.test_immutable_generation_v5r2r1 import locator, rebind_home_index, resource, snapshot_for
 
 
 AUTHORITY_ENUM = (
@@ -125,7 +125,7 @@ class ImmutableGenerationV5R2R2Tests(unittest.TestCase):
         receipt["registry_sha256"] = changed_hash
         fixed["registry/install-receipt.json"] = ig.jcs(receipt)
         self.refusal(
-            "source_bijection",
+            "member_identity",
             lambda: mut.construct_manifest_from_validated_snapshots(
                 fixed,
                 changed,
@@ -153,6 +153,7 @@ class ImmutableGenerationV5R2R2Tests(unittest.TestCase):
             receipt["registry_sha256"] = registry_hash
             receipt_path.write_bytes(ig.jcs(receipt))
             (home / layout.mirrors["registry"]).write_bytes(registry_raw)
+            rebind_home_index(home, registry_hash)
 
             fixed = members_at(home)
             snapshot = registry.validate_snapshot(
